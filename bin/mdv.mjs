@@ -33,6 +33,9 @@ if (args.includes('--help') || args.includes('-h')) {
                               always accepted; other names are refused to
                               block DNS rebinding.
     --no-open                 Don't auto-open browser
+    --single                  With a file path: serve only that file (no
+                              sibling listing, search or watching), for
+                              directories with very many files
     --no-remote               Disable the remote URL fetcher (Cmd+L remote mode)
     --allow-private-remote    Also fetch private/loopback remote URLs (opt-in)
     --remote-max-size <bytes> Max remote response size in bytes (default: 5242880)
@@ -59,6 +62,7 @@ if (args.includes('--help') || args.includes('-h')) {
     docview                  # View current directory
     docview ./docs           # View ./docs directory
     docview README.md        # Open specific file
+    docview huge/log.md --single  # Open only this file
     mdv config.yaml -p 8080  # Custom port
 `);
   process.exit(0);

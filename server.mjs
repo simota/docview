@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { createReadStream, readFileSync, realpathSync } from 'node:fs';
-import { readFile, readdir, stat, realpath, open } from 'node:fs/promises';
+import { readFile, readdir, stat, lstat, realpath, open } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { join, resolve, relative, extname, basename, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -163,6 +163,9 @@ async function createTextReadStream(filePath) {
 const args = process.argv.slice(2);
 let targetDir = process.cwd();
 let initialFile = null;
+// --single: serve only the given file. Directory walks and the watcher never
+// enumerate its siblings, so a huge parent directory stays cheap.
+let singleFile = false;
 let port = 4000;
 // Bind loopback-only by default so the viewer (and its unauthenticated APIs)
 // is not reachable from other machines on the LAN. Opt in with --host.
@@ -233,6 +236,8 @@ for (let i = 0; i < args.length; i++) {
       ));
     }
     remoteMaxSize = parsedSize;
+  } else if (args[i] === '--single') {
+    singleFile = true;
   } else if (args[i] === '--remote-strict-tls') {
     remoteInsecureTls = false;
   } else if (args[i] === '--remote-insecure-tls') {
@@ -254,6 +259,13 @@ for (let i = 0; i < args.length; i++) {
       targetDir = resolved;
     }
   }
+}
+
+if (singleFile && !initialFile) {
+  reportAndExit(Object.assign(
+    new Error('--single には既存のファイルパスを指定してください'),
+    { code: 'EINVALIDSINGLE' },
+  ));
 }
 
 try {
@@ -1094,8 +1106,24 @@ const sseClients = new Set();
 // sorting, so the output is unchanged.
 const TREE_STAT_CONCURRENCY = 8;
 
+/**
+ * Directory entries visible to the tree, search and other scanners. With
+ * --single only the served file is listed, and nothing below the root.
+ */
+async function listDir(dir) {
+  if (!singleFile) return readdir(dir, { withFileTypes: true });
+  if (dir !== targetDir) return [];
+  // lstat instead of readdir: Stats has the same isDirectory/isSymbolicLink
+  // methods as a Dirent, and the sibling count no longer matters.
+  try {
+    return [Object.assign(await lstat(join(dir, initialFile)), { name: initialFile })];
+  } catch {
+    return [];
+  }
+}
+
 async function buildTree(dir, base = dir) {
-  const entries = await readdir(dir, { withFileTypes: true });
+  const entries = await listDir(dir);
   const items = await mapWithConcurrency(entries, TREE_STAT_CONCURRENCY, (entry) => buildTreeEntry(entry, dir, base));
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -1247,7 +1275,7 @@ async function checkLinks(scope) {
 
   async function walk(dir) {
     let entries;
-    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await listDir(dir); } catch { return; }
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
       const rel = relative(targetDir, fullPath).replace(/\\/g, '/');
@@ -1413,7 +1441,7 @@ async function gitWorkingTreeStatus() {
   } catch {
     return null;
   }
-  const out = await runGit(realRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], { maxBuffer: 8 * 1024 * 1024 });
+  const out = await runGit(realRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', singleFile ? `:(literal)${initialFile}` : '.'], { maxBuffer: 8 * 1024 * 1024 });
   const files = {};
   let count = 0;
   let truncated = false;
@@ -2345,7 +2373,7 @@ const server = createServer(async (req, res) => {
 
     async function searchDir(dir) {
       if (results.length >= 100) return;
-      const entries = await readdir(dir, { withFileTypes: true });
+      const entries = await listDir(dir);
       for (const entry of entries) {
         if (results.length >= 100) return;
         const fullPath = join(dir, entry.name);
@@ -2465,7 +2493,7 @@ const server = createServer(async (req, res) => {
     async function collectMedia(dir, items) {
       if (items.length >= limitNum) return true;
       let entries;
-      try { entries = await readdir(dir, { withFileTypes: true }); }
+      try { entries = await listDir(dir); }
       catch { return false; }
 
       for (const entry of entries) {
@@ -2611,7 +2639,7 @@ const server = createServer(async (req, res) => {
 
     async function scanBacklinks(dir) {
       if (backlinks.length >= 50) return;
-      const entries = await readdir(dir, { withFileTypes: true });
+      const entries = await listDir(dir);
       for (const entry of entries) {
         if (backlinks.length >= 50) return;
         const fullPath = join(dir, entry.name);
@@ -2894,7 +2922,7 @@ function isWatchTarget(relPath) {
   return isSupportedFilename(name);
 }
 
-const watcher = chokidar.watch(targetDir, {
+const watcher = chokidar.watch(singleFile ? join(targetDir, initialFile) : targetDir, {
   cwd: targetDir,
   ignoreInitial: true,
   ignored: (path, stats) => isWatchIgnored(path, stats),
@@ -2981,7 +3009,7 @@ server.listen(port, host, () => {
   console.log(BANNER);
   console.log(`  ─────────────────────────────────────────────`);
   console.log(`  Watching:  ${targetDir}`);
-  if (initialFile) console.log(`  File:      ${initialFile}`);
+  if (initialFile) console.log(`  File:      ${initialFile}${singleFile ? ' (single)' : ''}`);
   console.log(`  Server:    ${browserUrl}`);
   if (remoteEnabled) {
     const priv = allowPrivateRemote ? ' (incl. private IPs)' : '';

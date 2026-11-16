@@ -401,6 +401,51 @@ test('file tree lists nested entries in order with metadata', async (t) => {
   ]);
 });
 
+test('--single lists, searches and watches only the given file', async (t) => {
+  const directory = join(fixture, 'single');
+  await mkdir(join(directory, 'sub'), { recursive: true });
+  for (const name of ['only.md', 'sibling.md', 'sub/deep.md']) {
+    await writeFile(join(directory, name), `${name} SINGLE_NEEDLE [x](only.md)\n`);
+  }
+  const server = await startServer(t, { directory: join(directory, 'only.md'), args: ['--single'] });
+  const { tree } = await (await server.request('/api/tree')).json();
+  assert.deepEqual(tree.map((item) => item.path), ['only.md']);
+  const results = await (await server.request('/api/search?q=SINGLE_NEEDLE')).json();
+  assert.deepEqual([...new Set(results.map((r) => r.path))], ['only.md']);
+  assert.deepEqual(await (await server.request('/api/backlinks?path=only.md')).json(), []);
+  const info = await (await server.request('/api/info')).json();
+  assert.equal(info.initialFile, 'only.md');
+
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const reader = (await fetch(server.base + '/api/watch', { signal: controller.signal })).body.getReader();
+  await reader.read();
+  const interval = setInterval(() => {
+    void writeFile(join(directory, 'sibling.md'), `${Date.now()}\n`);
+    void writeFile(join(directory, 'only.md'), `${Date.now()}\n`);
+  }, 200);
+  const timeout = setTimeout(() => controller.abort(), 4000);
+  t.after(() => { clearInterval(interval); clearTimeout(timeout); });
+  let events = '';
+  while (!events.includes('"path":"only.md"')) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    events += Buffer.from(value).toString();
+  }
+  assert.match(events, /"event":"change","path":"only\.md"/);
+  assert.doesNotMatch(events, /sibling\.md/);
+});
+
+test('--single refuses a directory argument', async () => {
+  const child = spawn(NODE, [join(ROOT, 'server.mjs'), docs, '--single'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const [code] = await once(child, 'exit');
+  assert.notEqual(code, 0);
+  assert.match(output, /--single/);
+});
+
 test('backlinks resolve Markdown links like the viewer does', async (t) => {
   const directory = join(fixture, 'backlinks');
   await mkdir(join(directory, 'sub'), { recursive: true });

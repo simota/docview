@@ -121,6 +121,9 @@ docview README.md
 # Use the mdv alias with a custom port
 mdv config.yaml -p 8080
 
+# Open only this file, without scanning its (huge) directory
+docview huge-dir/notes.md --single
+
 # Don't auto-open the browser
 docview ./docs --no-open
 ```
@@ -131,6 +134,7 @@ docview ./docs --no-open
 |-----------------------|-------------------------------------|---------|
 | `-p`, `--port <port>` | Port number                         | `4000`  |
 | `--no-open`           | Don't auto-open the browser         | —       |
+| `--single`            | With a file path, serve only that file: siblings are not listed, searched or watched. Use it when the file's directory holds a very large number of files | — |
 | `--host <address>`    | Bind address (`0.0.0.0` exposes it on the LAN) | `127.0.0.1` |
 | `--allowed-host <name>` | Also accept this `Host` header name, e.g. a LAN hostname (repeatable). IP addresses and `localhost` are always accepted; other names are refused to block DNS rebinding | — |
 | `-h`, `--help`        | Show help                           | —       |
