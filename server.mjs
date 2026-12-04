@@ -10,9 +10,15 @@ import { isIP } from 'node:net';
 import chokidar from 'chokidar';
 import Papa from 'papaparse';
 import { createRegexSearch } from './lib/server-regex.mjs';
-import { hasUtf8Bom, detectEncoding, decodeTextBuffer } from './lib/text-decode.mjs';
+import { hasUtf8Bom, detectEncoding, decodeTextBuffer, ENCODING_SAMPLE_BYTES } from './lib/text-decode.mjs';
 import { mapWithConcurrency, forEachOrdered } from './lib/concurrency.mjs';
 import { FileDerivedCache } from './lib/file-cache.mjs';
+import { maskSecrets } from './lib/secret-mask.mjs';
+import { wikiLinkHref } from './lib/wiki-link.mjs';
+import {
+  EXTENSIONS_BY_TYPE, CRON_FILENAMES as CRON_FILENAME_LIST, BINARY_TYPES,
+  SUPPORTED_EXTENSIONS as SUPPORTED_EXT_LIST,
+} from './lib/file-types.mjs';
 import { scanStat, scanReaddir, scanReadFile } from './lib/adaptive-fs.mjs';
 import {
   parseDimensions, buildDimensions, parsePngTextChunksFromFile,
@@ -141,29 +147,37 @@ async function scanReadFileText(filePath) {
   return decodeTextBuffer(await scanReadFile(filePath));
 }
 
-/**
- * Create a Readable stream of UTF-8 text from a file, auto-detecting encoding.
- * For UTF-8 files, uses createReadStream directly.
- * For non-UTF-8 files, reads the entire file, decodes, and wraps as a stream.
- */
-async function createTextReadStream(filePath) {
-  // Sample first 4KB to detect encoding
-  const { open } = await import('node:fs/promises');
+/** Encoding of a file, decided from its first ENCODING_SAMPLE_BYTES. */
+async function detectFileEncoding(filePath) {
   const fh = await open(filePath, 'r');
   try {
-    const sample = Buffer.alloc(4096);
-    const { bytesRead } = await fh.read(sample, 0, 4096, 0);
-    const encoding = detectEncoding(sample.subarray(0, bytesRead));
-    if (encoding === 'utf-8') {
-      return createReadStream(filePath, { encoding: 'utf-8', start: hasUtf8Bom(sample) ? 3 : 0 });
-    }
-    // Non-UTF-8: read full file, decode, return as stream
-    const buf = await readFile(filePath);
-    const text = new TextDecoder(encoding).decode(buf);
-    return Readable.from([text]);
+    const sample = Buffer.alloc(ENCODING_SAMPLE_BYTES);
+    const { bytesRead } = await fh.read(sample, 0, ENCODING_SAMPLE_BYTES, 0);
+    return detectEncoding(sample.subarray(0, bytesRead));
   } finally {
     await fh.close();
   }
+}
+
+/**
+ * Create a Readable stream of UTF-8 text from a file, auto-detecting encoding
+ * like readFileText. UTF-8 files are streamed from disk (BOM skipped); other
+ * encodings are read whole, decoded, and wrapped as a stream.
+ */
+async function createTextReadStream(filePath) {
+  const encoding = await detectFileEncoding(filePath);
+  if (encoding === 'utf-8') {
+    const head = Buffer.alloc(3);
+    const fh = await open(filePath, 'r');
+    try {
+      await fh.read(head, 0, 3, 0);
+    } finally {
+      await fh.close();
+    }
+    return createReadStream(filePath, { encoding: 'utf-8', start: hasUtf8Bom(head) ? 3 : 0 });
+  }
+  const text = new TextDecoder(encoding).decode(await readFile(filePath));
+  return Readable.from([text]);
 }
 
 // Parse CLI args
@@ -288,7 +302,8 @@ try {
 // real repos do not flood the UI with generated noise.
 //
 // NOTE: hidden *files* (e.g. `.env`, `.docview.css`) are intentionally NOT
-// excluded — only hidden *directories* are. We therefore do not honor
+// excluded — only hidden *directories* are. (Image/video galleries are the one
+// exception: they leave out hidden files such as thumbnails.) We therefore do not honor
 // `.gitignore` automatically, because `.env` is commonly git-ignored yet users
 // expect to view it here. Project-specific exclusions go in `.docviewignore`.
 const DEFAULT_IGNORED_DIRS = new Set([
@@ -326,17 +341,14 @@ function loadDocviewIgnore(dir) {
     .filter((line) => line && !line.startsWith('#'));
 }
 
-let docviewIgnoreLines = loadDocviewIgnore(targetDir);
-let docviewIgnorePatterns = docviewIgnoreLines.map(compileIgnorePattern);
+let docviewIgnorePatterns = loadDocviewIgnore(targetDir).map(compileIgnorePattern);
 
 // Re-read `.docviewignore` so edits take effect without a server restart.
-// Called at the start of each directory-walking handler (tree/search/etc).
+// Called at the start of each directory-walking handler (tree/search/etc);
+// the watcher uses whatever the latest request loaded.
 function refreshDocviewIgnore() {
-  docviewIgnoreLines = loadDocviewIgnore(targetDir);
-  docviewIgnorePatterns = docviewIgnoreLines.map(compileIgnorePattern);
+  docviewIgnorePatterns = loadDocviewIgnore(targetDir).map(compileIgnorePattern);
 }
-
-
 
 /** Test a user `.docviewignore` pattern set against an entry. */
 function matchesIgnorePattern(name, relPath) {
@@ -364,33 +376,25 @@ function shouldSkipFile(name, relPath) {
   return matchesIgnorePattern(name, relPath);
 }
 
-const SUPPORTED_EXTENSIONS = new Set([
-  // Markdown
-  '.md', '.markdown', '.mdx', '.txt',
-  // HTML (rendered in a sandboxed iframe by the frontend)
-  '.html', '.htm',
-  // Diagrams
-  '.mmd', '.mermaid',
-  // Data
-  '.json', '.jsonl', '.ndjson', '.yaml', '.yml', '.csv', '.tsv',
-  // Office / iWork documents (listed and served as binary; browser preview is handled by the frontend)
-  '.xls', '.xlsx', '.ppt', '.pptx', '.numbers', '.pages', '.key',
-  // PDF (streamed with Range support; rendered by the browser's built-in viewer in an iframe)
-  '.pdf',
-  // Config
-  '.toml', '.ini', '.conf', '.env', '.cfg', '.properties',
-  // Logs
-  '.log',
-  // Crontab
-  '.cron', '.crontab',
-  // Images
-  '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico',
-  // Videos (Phase 1 — see docs/design/video-support.md)
-  '.mp4', '.m4v', '.webm', '.ogv', '.mov',
-]);
+/**
+ * Would the tree walk skip `relPath` (root-relative, `/`- or `sep`-separated)?
+ * Applies shouldSkipDir to every parent segment and to the last one when
+ * `isDirectory`, else shouldSkipFile — for paths that arrive without a walk
+ * (watcher events, `git status` output).
+ */
+function isSkippedPath(relPath, isDirectory) {
+  const segments = relPath.split(/[\\/]/);
+  for (let i = 0; i < segments.length; i++) {
+    const segmentRel = segments.slice(0, i + 1).join('/');
+    const isFile = i === segments.length - 1 && !isDirectory;
+    const skip = isFile ? shouldSkipFile(segments[i], segmentRel) : shouldSkipDir(segments[i], segmentRel);
+    if (skip) return true;
+  }
+  return false;
+}
 
-// crontab ファイルは拡張子を持たないことが多い (例: crontab, /etc/crontab)
-const CRON_FILENAMES = new Set(['crontab']);
+const SUPPORTED_EXTENSIONS = new Set(SUPPORTED_EXT_LIST);
+const CRON_FILENAMES = new Set(CRON_FILENAME_LIST);
 function isSupportedFilename(name) {
   const lower = name.toLowerCase();
   // `extname('.env')` is '' in Node, so bare dotfiles whose whole name matches a
@@ -402,19 +406,21 @@ function isSupportedFilename(name) {
   );
 }
 
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico']);
-const VIDEO_EXTENSIONS = new Set(['.mp4', '.m4v', '.webm', '.ogv', '.mov']);
-const OFFICE_EXTENSIONS = new Set(['.xls', '.xlsx', '.ppt', '.pptx', '.numbers', '.pages', '.key']);
-const PDF_EXTENSIONS = new Set(['.pdf']);
+const IMAGE_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.image);
+const VIDEO_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.video);
+const OFFICE_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.office);
+const PDF_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.pdf);
+const MARKDOWN_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.markdown);
+const CSV_EXTENSIONS = new Set(EXTENSIONS_BY_TYPE.csv);
 // Binary formats: never read as text (line counts, full-text search, in-file search).
+const BINARY_EXTENSIONS = new Set(BINARY_TYPES.flatMap((type) => EXTENSIONS_BY_TYPE[type]));
 function isBinaryExt(ext) {
-  return IMAGE_EXTENSIONS.has(ext) || VIDEO_EXTENSIONS.has(ext) || OFFICE_EXTENSIONS.has(ext) || PDF_EXTENSIONS.has(ext);
+  return BINARY_EXTENSIONS.has(ext);
 }
 const SEARCH_CONTEXT_LINES = 20;
-// Largest file the directory-wide full-text search will read whole. Bigger
-// files are skipped so a huge fixture can't block the event loop (see searchDir).
-const MAX_SEARCH_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
-const MAX_SEARCH_FILE_BYTES_BIG = BigInt(MAX_SEARCH_FILE_BYTES);
+// Largest file a whole-tree scan (full-text search, backlinks, link check)
+// reads. Bigger files are skipped so a huge fixture can't block the event loop.
+const MAX_SCAN_FILE_BYTES = 10n * 1024n * 1024n; // 10 MB, compared with bigint stats
 
 // Whole-corpus scans (search, backlinks, link check) read this many files
 // concurrently; results are still consumed in walk order.
@@ -429,91 +435,12 @@ const REGEX_BATCH_CHARS = 2 * 1024 * 1024;
 const FILE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
 const fileCache = new FileDerivedCache(FILE_CACHE_MAX_BYTES);
 const utf8Encoder = new TextEncoder();
-const REDACTED = '[REDACTED]';
-const SECRET_KEY_RE =
-  /(?:^|[_\-\s.])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|authorization|auth[_-]?token|bearer|cookie|session)(?:$|[_\-\s.])/i;
-
-// Match keys separately so quoted and structured values can be consumed whole.
-const KEY_VALUE_RE = /(["']?)([A-Za-z_][A-Za-z0-9_.-]*)(\1[ \t]*[:=][ \t]*)/g;
-
-const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const HEX_SECRET_RE = /\b[a-f0-9]{32,}\b/gi;
-const TOKENISH_RE = /\b(?=[A-Za-z0-9._~+/=-]{28,}\b)(?=[A-Za-z0-9._~+/=-]*[A-Za-z])(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]+\b/g;
-
-
-function isLikelySecretKey(key) {
-  if (typeof key !== 'string') return false;
-  const normalized = key.replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2').replace(/([a-z0-9])([A-Z])/g, '$1_$2');
-  return SECRET_KEY_RE.test(normalized);
-}
-
-
-/** Redact the entire assigned value, including spaces, escapes and containers. */
-function maskKeyValues(text) {
-  const re = new RegExp(KEY_VALUE_RE.source, 'g');
-  let out = '';
-  let last = 0;
-  let match;
-  while ((match = re.exec(text)) !== null) {
-    if (!isLikelySecretKey(match[2])) continue;
-    const start = re.lastIndex;
-    const first = text[start];
-    if (first === undefined || /[\r\n]/.test(first)) continue;
-    let end = start;
-    let quote = '';
-    const stack = [];
-    if (first === '"' || first === "'") quote = first;
-    if (quote) {
-      end++;
-      while (end < text.length) {
-        if (text[end] === '\\') { end += 2; continue; }
-        if (text[end++] === quote) break;
-      }
-    } else if (first === '{' || first === '[') {
-      for (; end < text.length; end++) {
-        const ch = text[end];
-        if (quote) {
-          if (ch === '\\') { end++; continue; }
-          if (ch === quote) quote = '';
-        } else if (ch === '"' || ch === "'") quote = ch;
-        else if (ch === '{' || ch === '[') stack.push(ch);
-        else if (ch === '}' || ch === ']') {
-          stack.pop();
-          if (!stack.length) { end++; break; }
-        }
-      }
-    } else if (!match[1] && /(?:authorization|cookie)$/i.test(match[2])) {
-      // Header values include schemes and multiple cookies separated by spaces.
-      while (end < text.length && !/[\r\n]/.test(text[end])) end++;
-    } else {
-      while (end < text.length && !/[\s,;&}\]"']/.test(text[end])) end++;
-    }
-    if (end === start) continue;
-    const valueQuote = first === '"' || first === "'" ? first : '';
-    out += text.slice(last, start) + valueQuote + REDACTED + valueQuote;
-    last = end;
-    re.lastIndex = end;
-  }
-  return out + text.slice(last);
-}
-
-function maskSecrets(text) {
-  if (!text) return text;
-  return maskKeyValues(text)
-    .replace(BEARER_RE, (_match, prefix) => `${prefix}${REDACTED}`)
-    .replace(JWT_RE, REDACTED)
-    .replace(HEX_SECRET_RE, REDACTED)
-    .replace(TOKENISH_RE, (match) => {
-      if (!/[A-Z]/.test(match) && !/[+/=_-]/.test(match)) return match;
-      return REDACTED;
-    });
-}
 
 // --- Remote URL fetching (Phase 3) ---
-// Primary gate: URL path extension must be in SUPPORTED_EXTENSIONS.
-// Secondary gate: Content-Type must be in REMOTE_MIME_ALLOW (used when URL has no / unsupported ext).
-// Hard deny: Content-Type in REMOTE_MIME_DENY is rejected even if the extension is allowed.
+// Extension gate: a URL path with an extension must use a SUPPORTED_EXTENSIONS
+// one (else 415). Without an extension, the Content-Type must be in
+// REMOTE_MIME_ALLOW instead. Hard deny: a Content-Type in REMOTE_MIME_DENY is
+// rejected even when the extension is allowed.
 const REMOTE_MIME_ALLOW = new Set([
   'text/markdown', 'text/x-markdown', 'text/plain',
   'application/json', 'application/yaml', 'application/x-yaml',
@@ -580,7 +507,8 @@ function normalizeContentType(ct) {
  *   { status, error }   // any error condition
  */
 async function fetchRemoteUrl(rawUrl, config, hopsLeft = 3) {
-  const { maxSize, allowPrivate, insecureTls = false, timeoutMs = 5000 } = config;
+  // insecureTls has no default here: the CLI owns it (--remote-strict-tls).
+  const { maxSize, allowPrivate, insecureTls, timeoutMs = 5000 } = config;
 
   let urlObj;
   try { urlObj = new URL(rawUrl); } catch {
@@ -591,9 +519,8 @@ async function fetchRemoteUrl(rawUrl, config, hopsLeft = 3) {
   }
 
   const ext = extname(urlObj.pathname).toLowerCase();
-  const extAllowed = ext.length > 0 && SUPPORTED_EXTENSIONS.has(ext);
-  const hasExt = ext.length > 0;
-  if (hasExt && !extAllowed) {
+  const extAllowed = SUPPORTED_EXTENSIONS.has(ext);
+  if (ext && !extAllowed) {
     return { status: 415, error: `Unsupported file extension: ${ext}` };
   }
 
@@ -633,7 +560,7 @@ async function fetchRemoteUrl(rawUrl, config, hopsLeft = 3) {
   // without needing a custom `lookup` hook (which has been unreliable across
   // Node versions). The Host header keeps the origin server's virtual host
   // routing intact, and servername drives TLS SNI.
-  const port = urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80);
+  const remotePort = urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80);
   const hostHeader = urlObj.port ? `${urlObj.hostname}:${urlObj.port}` : urlObj.hostname;
 
   return new Promise((resolve) => {
@@ -641,7 +568,7 @@ async function fetchRemoteUrl(rawUrl, config, hopsLeft = 3) {
       method: 'GET',
       host: address,
       path: urlObj.pathname + urlObj.search,
-      port,
+      port: remotePort,
       headers: {
         // Fresh request — no cookies / auth leakage
         'Host': hostHeader,
@@ -825,11 +752,17 @@ function pdfHeaders(res, mtime) {
   return { 'Content-Type': 'application/pdf', 'X-Frame-Options': 'SAMEORIGIN', 'X-File-Mtime': mtime };
 }
 
-async function serveRawFile(req, res, filePath) {
+/**
+ * Serve a file below the root (/api/file and /api/raw/*). Binary types are
+ * sent as bytes (video / PDF with Range support); anything else is decoded as
+ * text. `lineRange` ({ offset, limit, records }) returns only those lines of a
+ * text file — or CSV/TSV records when `records` — with chunk headers; null
+ * returns the whole file.
+ */
+async function serveFile(req, res, filePath, lineRange = null) {
   const resolved = await safePath(filePath);
   if (!resolved) {
-    res.writeHead(403, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Access denied' }));
+    sendJson(res, 403, { error: 'Access denied' });
     return;
   }
 
@@ -859,8 +792,7 @@ async function serveRawFile(req, res, filePath) {
 
     if (OFFICE_EXTENSIONS.has(ext)) {
       if (fileStat.isDirectory()) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Cannot stream package directory: ${filePath}` }));
+        sendJson(res, 400, { error: `Cannot stream package directory: ${filePath}` });
         return;
       }
       const mime = OFFICE_MIME[ext] || 'application/octet-stream';
@@ -881,12 +813,29 @@ async function serveRawFile(req, res, filePath) {
       return;
     }
 
+    if (lineRange) {
+      const { offset, limit } = lineRange;
+      const { lines, totalLines } = lineRange.records && CSV_EXTENSIONS.has(ext)
+        ? await readCsvRecords(resolved, offset, limit)
+        : await readLineRange(resolved, offset, limit);
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-File-Mtime': mtime,
+        'X-Total-Lines': String(totalLines),
+        'X-Chunk-Offset': String(offset),
+        'X-Chunk-Limit': String(limit),
+        'X-Has-More': String(offset + lines.length < totalLines),
+        'Access-Control-Expose-Headers': 'X-File-Mtime, X-Total-Lines, X-Chunk-Offset, X-Chunk-Limit, X-Has-More',
+      });
+      res.end(lines.join('\n'));
+      return;
+    }
+
     const content = await readFileText(resolved);
     res.writeHead(200, { 'Content-Type': TEXT_MIME[ext] || 'text/plain; charset=utf-8', 'X-File-Mtime': mtime, ...documentSandboxHeaders(ext) });
     res.end(content);
   } catch {
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'File not found' }));
+    sendJson(res, 404, { error: 'File not found' });
   }
 }
 
@@ -974,6 +923,69 @@ async function launchDefaultApp(filePath) {
   return spec;
 }
 
+// /api/open opens a supported file (or an Office package directory) in its
+// default app; /api/reveal opens a folder ('' = the served root) in the file
+// manager. Both take a JSON body { path, dryRun? } and only accept trusted
+// same-origin localhost requests.
+const OPEN_FILE = {
+  action: 'open', noun: 'file', nouns: 'files', allowRoot: false,
+  /** Error { status, error } when `resolved` cannot be opened, else null. */
+  check(fileStat, resolved, reqPath) {
+    const ext = extname(resolved).toLowerCase();
+    const isSupportedPackageDir = fileStat.isDirectory() && OFFICE_EXTENSIONS.has(ext);
+    if (!fileStat.isFile() && !isSupportedPackageDir) return { status: 400, error: `Not a file: ${reqPath}` };
+    if (!isSupportedFilename(basename(resolved))) return { status: 415, error: `Unsupported file type: ${reqPath}` };
+    return null;
+  },
+};
+const REVEAL_FOLDER = {
+  action: 'reveal', noun: 'folder', nouns: 'folders', allowRoot: true,
+  check(fileStat, _resolved, reqPath) {
+    return fileStat.isDirectory() ? null : { status: 400, error: `Not a directory: ${reqPath}` };
+  },
+};
+
+async function handleOsOpenRequest(req, res, kind) {
+  if (!isTrustedOpenRequest(req)) {
+    sendJson(res, 403, { error: `Only same-origin localhost ${kind.action} requests are allowed` });
+    return;
+  }
+  let data;
+  try {
+    data = await readJsonRequestBody(req);
+  } catch (err) {
+    sendJson(res, err.status || 400, { error: err.message || 'Invalid request body' });
+    return;
+  }
+  const reqPath = typeof data?.path === 'string' ? data.path : '';
+  if (!reqPath && !kind.allowRoot) {
+    sendJson(res, 400, { error: 'Missing path' });
+    return;
+  }
+  const resolved = await safePath(reqPath);
+  if (!resolved) {
+    sendJson(res, 403, { error: 'Access denied' });
+    return;
+  }
+  try {
+    const rejection = kind.check(await stat(resolved), resolved, reqPath);
+    if (rejection) {
+      sendJson(res, rejection.status, { error: rejection.error });
+      return;
+    }
+    const spec = getOpenCommand(resolved);
+    if (!spec) {
+      sendJson(res, 501, { error: `Opening ${kind.nouns} is not supported on ${process.platform}` });
+      return;
+    }
+    const dryRun = Boolean(data?.dryRun);
+    if (!dryRun) await launchDefaultApp(resolved);
+    sendJson(res, 200, { ok: true, path: reqPath, platform: process.platform, opener: spec.command, dryRun });
+  } catch (err) {
+    sendJson(res, err.status || 500, { error: err.message || `Failed to open ${kind.noun}` });
+  }
+}
+
 function isTrustedLocalHostname(hostname) {
   const lower = (hostname || '').toLowerCase();
   return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]';
@@ -1020,13 +1032,13 @@ function isCrossOriginWrite(req) {
 function isTrustedOpenRequest(req) {
   const origin = req.headers.origin;
   if (!origin) return false;
-  const host = req.headers.host;
-  if (!host) return false;
+  const hostHeader = req.headers.host;
+  if (!hostHeader) return false;
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
   try {
     const originUrl = new URL(origin);
-    return originUrl.host === host && isTrustedLocalHostname(originUrl.hostname);
+    return originUrl.host === hostHeader && isTrustedLocalHostname(originUrl.hostname);
   } catch {
     return false;
   }
@@ -1125,7 +1137,7 @@ const sseClients = new Set();
 // run concurrently instead of one syscall round trip at a time.
 // Subdirectories are still walked one at a time, which keeps the in-flight
 // work (and memory) per request bounded. Results keep readdir order before
-// sorting, so the output is unchanged.
+// sorting, so concurrency does not change the output order.
 const TREE_STAT_CONCURRENCY = 8;
 
 /**
@@ -1210,38 +1222,25 @@ async function buildTreeEntry(entry, dir, relDir) {
   const { fullPath, relPath } = childPaths(dir, relDir, entry.name);
   if (entry.isSymbolicLink() && !await safePath(relPath)) return null;
 
-  if (entry.isDirectory()) {
-    if (isSupportedFilename(entry.name) && OFFICE_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-      if (shouldSkipFile(entry.name, relPath)) return null;
-      let size;
-      let mtime;
-      try {
-        const st = await scanStat(fullPath);
-        size = st.size;
-        mtime = st.mtime.toISOString();
-      } catch {
-        // Directory package disappeared between readdir and stat — skip metadata
-      }
-      return { name: entry.name, path: relPath, type: 'file', size, mtime };
-    }
+  // Office / iWork packages (e.g. a `.pages` bundle) are directories listed as files.
+  const isPackageDir = entry.isDirectory() && OFFICE_EXTENSIONS.has(extname(entry.name).toLowerCase());
+  if (entry.isDirectory() && !isPackageDir) {
     // Skip built-in/ignored/hidden dirs but allow hidden files (e.g. .env).
     if (shouldSkipDir(entry.name, relPath)) return null;
     return { name: entry.name, path: relPath, type: 'dir', children: null };
   }
-  if (isSupportedFilename(entry.name)) {
-    if (shouldSkipFile(entry.name, relPath)) return null;
-    let size;
-    let mtime;
-    try {
-      const st = await scanStat(fullPath);
-      size = st.size;
-      mtime = st.mtime.toISOString();
-    } catch {
-      // File disappeared between readdir and stat — skip metadata
-    }
-    return { name: entry.name, path: relPath, type: 'file', size, mtime };
+  if (!isPackageDir && !isSupportedFilename(entry.name)) return null;
+  if (shouldSkipFile(entry.name, relPath)) return null;
+  let size;
+  let mtime;
+  try {
+    const st = await scanStat(fullPath);
+    size = st.size;
+    mtime = st.mtime.toISOString();
+  } catch {
+    // Entry disappeared between readdir and stat — skip metadata
   }
-  return null;
+  return { name: entry.name, path: relPath, type: 'file', size, mtime };
 }
 
 // Safe path resolution (prevent traversal + symlink bypass)
@@ -1253,6 +1252,8 @@ async function safePath(reqPath) {
   try {
     // Resolve symlinks to real path and re-check
     const real = await realpath(resolved);
+    // Not cached: targetDir is only realpath'd at startup if it existed then,
+    // and the root may be created later (e.g. below a symlinked /tmp).
     const realBase = await realpath(targetDir);
     const realPrefix = realBase.endsWith(sep) ? realBase : realBase + sep;
     if (real !== realBase && !real.startsWith(realPrefix)) return null;
@@ -1265,28 +1266,41 @@ async function safePath(reqPath) {
   }
 }
 
+/** Scheme-qualified (`https:`, `mailto:` …) or protocol-relative destination. */
+const EXTERNAL_LINK_RE = /^(?:[a-z][a-z\d+.-]*:|\/\/)/i;
+
 /**
- * Resolve one link for /api/backlinks, mirroring the viewer: Markdown
- * destinations resolve like URLs against the source file and are
- * percent-decoded (resolveDocumentResource), and wiki links default to `.md`.
- * Only unqualified wiki links also match by name in any folder (`byName`).
- * Null for external links and destinations that cannot be resolved.
+ * Served-root-relative path a link destination points at, resolved like the
+ * viewer does (src/main.ts resolveDocumentResource): as a URL against the
+ * source file, then percent-decoded. Throws on a malformed destination.
+ */
+function resolveAgainstSource(dest, sourcePath) {
+  const base = sourcePath.split('/').map(encodeURIComponent).join('/');
+  return decodeURIComponent(new URL(dest, `https://docview.invalid/${base}`).pathname.slice(1));
+}
+
+/**
+ * Resolve one link for /api/backlinks. Paths resolve exactly like the viewer
+ * and the link check (resolveAgainstSource, wikiLinkHref). Backlinks are more
+ * lenient on purpose: an unqualified wiki link (`[[name]]`) also matches a
+ * file of that name in any folder (`byName`), as note apps do, although the
+ * viewer opens it relative to the source and the link check reports it
+ * broken there. Null for external links and malformed destinations.
  */
 function resolveBacklinkCandidate(link, sourcePath, isWiki) {
   let dest = link.trim();
   if (isWiki) {
-    dest = dest.split(/[?#]/)[0].trim();
-    if (dest && !(dest.split('/').pop() || '').includes('.')) dest += '.md';
+    // Drop ?query / #fragment first: a `/` inside them does not qualify the name.
+    dest = wikiLinkHref(dest.split(/[?#]/)[0].trim());
   } else if (dest.startsWith('<')) {
     const close = dest.indexOf('>');
     dest = dest.slice(1, close === -1 ? undefined : close);
   } else {
     dest = dest.split(/\s/)[0]; // drop an optional "title"
   }
-  if (!dest || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(dest)) return null;
+  if (!dest || EXTERNAL_LINK_RE.test(dest)) return null;
   try {
-    const base = sourcePath.split('/').map(encodeURIComponent).join('/');
-    const resolved = decodeURIComponent(new URL(dest, `https://docview.invalid/${base}`).pathname.slice(1));
+    const resolved = resolveAgainstSource(dest, sourcePath);
     // `sub%2Fnotes` names a folder just like `sub/notes` once decoded.
     const qualified = decodeURIComponent(dest).includes('/');
     return { resolved, name: basename(resolved), byName: isWiki && !qualified };
@@ -1323,6 +1337,10 @@ function extractBacklinkCandidates(content, sourcePath) {
 // Finds relative links in Markdown documents whose target does not exist,
 // resolving them exactly like the viewer does (URL resolution against the
 // source file; wiki links default to `.md` and are relative to the source).
+// Unlike backlinks it skips links inside code, reads reference definitions,
+// and checks `.md` / `.markdown` / `.mdx` only — not `.txt`, which the viewer
+// and backlinks do treat as Markdown (scope difference kept as found; see
+// docs/audit-2026-12-04-clarity.md).
 
 const LINK_CHECK_EXT = new Set(['.md', '.markdown', '.mdx']);
 const LINK_CHECK_MAX_FILES = 5000;
@@ -1355,12 +1373,7 @@ function extractMarkdownLinks(text) {
   }
   const wiki = /\[\[([^[\]\n|]+)(?:\|[^[\]\n]*)?\]\]/g;
   while ((m = wiki.exec(text)) !== null) {
-    const target = m[1].trim();
-    const suffixStart = target.search(/[?#]/);
-    const path = suffixStart < 0 ? target : target.slice(0, suffixStart);
-    const filename = path.split('/').pop() || '';
-    const dest = path && !filename.includes('.') ? `${path}.md${suffixStart < 0 ? '' : target.slice(suffixStart)}` : target;
-    links.push({ raw: m[0], dest, kind: 'wiki', index: m.index });
+    links.push({ raw: m[0], dest: wikiLinkHref(m[1].trim()), kind: 'wiki', index: m.index });
   }
   return links.sort((a, b) => a.index - b.index);
 }
@@ -1368,11 +1381,9 @@ function extractMarkdownLinks(text) {
 /** Resolve a link destination against its source file; null for external/in-page links. */
 function resolveLinkTarget(dest, sourcePath) {
   const d = dest.trim();
-  if (!d || d.startsWith('#') || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(d)) return null;
+  if (!d || d.startsWith('#') || EXTERNAL_LINK_RE.test(d)) return null;
   try {
-    const base = sourcePath.split('/').map(encodeURIComponent).join('/');
-    const resolvedUrl = new URL(d, `https://docview.invalid/${base}`);
-    return decodeURIComponent(resolvedUrl.pathname.slice(1));
+    return resolveAgainstSource(d, sourcePath);
   } catch {
     return undefined; // malformed — reported as broken
   }
@@ -1448,7 +1459,7 @@ async function checkLinks(scope) {
   async function loadDocLinks(doc) {
     try {
       const st = await scanStat(doc.fullPath, { bigint: true });
-      if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+      if (st.size > MAX_SCAN_FILE_BYTES) return null;
       const cached = fileCache.get(doc.fullPath, st, 'checkLinks');
       if (cached !== undefined) return cached;
       const links = extractMarkdownLinksWithLines(await scanReadFileText(doc.fullPath));
@@ -1587,12 +1598,7 @@ async function gitWorkingTreeStatus() {
     const rel = relative(realRoot, join(toplevel, repoPath)).replace(/\\/g, '/');
     if (!rel || rel.startsWith('../') || rel === '..') continue;
     // Match the tree: skipped / .docviewignore'd paths are not reported.
-    const segments = rel.split('/');
-    let hidden = shouldSkipFile(segments[segments.length - 1], rel);
-    for (let j = 1; j < segments.length && !hidden; j++) {
-      hidden = shouldSkipDir(segments[j - 1], segments.slice(0, j).join('/'));
-    }
-    if (hidden) continue;
+    if (isSkippedPath(rel, false)) continue;
     let state = 'modified';
     if (code === '??') state = 'untracked';
     else if (code[0] === 'A' || code[1] === 'A') state = 'added';
@@ -1616,6 +1622,12 @@ async function gitFileLog(resolved, limit) {
   });
 }
 
+/**
+ * Whether one file's working copy differs from HEAD, for /api/git/log:
+ * 'clean' | 'untracked' | 'ignored' | 'modified' (any other change, including
+ * added / deleted / renamed). The tree's per-path badges use the finer
+ * vocabulary of gitWorkingTreeStatus instead.
+ */
 async function gitFileStatus(resolved) {
   const cwd = dirname(resolved);
   const out = await runGit(cwd, ['status', '--porcelain=v1', '--untracked-files=all', '--', `./${basename(resolved)}`]);
@@ -1754,17 +1766,14 @@ async function estimateLineCount(filePath, fileSize) {
       rl.on('error', reject);
     });
   }
-  // Sample first 8 KB
+  // Extrapolate from the newline density of the first 8 KB.
   const SAMPLE = 8192;
+  const encoding = await detectFileEncoding(filePath);
   const buf = Buffer.alloc(SAMPLE);
-  const { open } = await import('node:fs/promises');
   const fh = await open(filePath, 'r');
   try {
     const { bytesRead } = await fh.read(buf, 0, SAMPLE, 0);
-    const encoding = detectEncoding(buf.subarray(0, bytesRead));
-    const sample = encoding === 'utf-8'
-      ? buf.toString('utf-8', 0, bytesRead)
-      : new TextDecoder(encoding).decode(buf.subarray(0, bytesRead));
+    const sample = new TextDecoder(encoding).decode(buf.subarray(0, bytesRead));
     const newlines = (sample.match(/\n/g) || []).length;
     if (newlines === 0) return 1;
     const avgLineBytes = bytesRead / newlines;
@@ -1777,11 +1786,14 @@ async function estimateLineCount(filePath, fileSize) {
 /**
  * Search lines in a file matching a query string (case-insensitive).
  * Streams through the file and collects matching lines with pagination.
- * For CSV, always includes the header (line 0) in the response metadata.
+ * Resolves to { matches: [{ lineNum, text }], totalMatches, totalLines,
+ * headerLine }: `lineNum` is 0-based, `offset`/`limit` page over matches, and
+ * `headerLine` is the file's first line. For CSV/TSV that first line is the
+ * header and is never reported as a match.
  */
 async function searchFileLines(filePath, query, offset, limit) {
   const lowerQuery = query.toLowerCase();
-  const hasHeader = ['.csv', '.tsv'].includes(extname(filePath).toLowerCase());
+  const hasHeader = CSV_EXTENSIONS.has(extname(filePath).toLowerCase());
   const inputStream = await createTextReadStream(filePath);
   return new Promise((resolve, reject) => {
     const matches = [];
@@ -1851,8 +1863,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (isCrossOriginWrite(req)) {
-    res.writeHead(403, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Cross-origin requests are not allowed' }));
+    sendJson(res, 403, { error: 'Cross-origin requests are not allowed' });
     return;
   }
 
@@ -1868,11 +1879,9 @@ const server = createServer(async (req, res) => {
       refreshDocviewIgnore();
       const tree = await buildTree(targetDir);
       const rootName = basename(targetDir);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ root: rootName, tree }));
+      sendJson(res, 200, { root: rootName, tree });
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Internal server error' }));
+      sendJson(res, 500, { error: 'Internal server error' });
     }
     return;
   }
@@ -1881,14 +1890,12 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/file/meta') {
     const filePath = url.searchParams.get('path');
     if (!filePath) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path parameter' }));
+      sendJson(res, 400, { error: 'Missing path parameter' });
       return;
     }
     const resolved = await safePath(filePath);
     if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
+      sendJson(res, 403, { error: 'Access denied' });
       return;
     }
     try {
@@ -1900,15 +1907,14 @@ const server = createServer(async (req, res) => {
         ext,
         isDirectory: fileStat.isDirectory(),
       };
-      // For text files > 0 bytes, estimate line count from a sample
+      // Text files only: `lines` is exact up to 1 MB and extrapolated from the
+      // first 8 KB above that (estimateLineCount) — a hint, not a contract.
       if (fileStat.isFile() && !isBinaryExt(ext) && fileStat.size > 0) {
         meta.lines = await estimateLineCount(resolved, fileStat.size);
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(meta));
+      sendJson(res, 200, meta);
     } catch {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'File not found' }));
+      sendJson(res, 404, { error: 'File not found' });
     }
     return;
   }
@@ -1917,28 +1923,24 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/image/meta') {
     const filePath = url.searchParams.get('path');
     if (!filePath) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path parameter' }));
+      sendJson(res, 400, { error: 'Missing path parameter' });
       return;
     }
     const resolved = await safePath(filePath);
     if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
+      sendJson(res, 403, { error: 'Access denied' });
       return;
     }
     const ext = extname(resolved).toLowerCase();
     if (!IMAGE_EXTENSIONS.has(ext)) {
-      res.writeHead(415, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not an image file' }));
+      sendJson(res, 415, { error: 'Not an image file' });
       return;
     }
     let fileStat;
     try {
       fileStat = await stat(resolved);
     } catch {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'File not found' }));
+      sendJson(res, 404, { error: 'File not found' });
       return;
     }
 
@@ -1961,9 +1963,10 @@ const server = createServer(async (req, res) => {
     const mime = IMAGE_MIME[ext] || 'application/octet-stream';
 
     // dimensions (FR-5) — ヘッダスライスで判定
+    let rawDim = null;
     let dimensions = null;
     try {
-      const rawDim = parseDimensions(headerBuf, ext);
+      rawDim = parseDimensions(headerBuf, ext);
       dimensions = buildDimensions(rawDim, ext);
     } catch { /* best-effort */ }
 
@@ -1984,9 +1987,8 @@ const server = createServer(async (req, res) => {
     } catch { /* best-effort */ }
 
     // PNG color info from IHDR (FR-7) — ヘッダスライスで足りる
-    if (ext === '.png') {
+    if (ext === '.png' && rawDim) {
       try {
-        const rawDim = parseDimensions(headerBuf, ext);
         const pngColor = extractPngColorInfo(headerBuf, rawDim);
         if (pngColor) color = pngColor;
       } catch { /* best-effort */ }
@@ -2042,99 +2044,30 @@ const server = createServer(async (req, res) => {
     try {
       rawPath = decodeURIComponent(url.pathname.slice('/api/raw/'.length));
     } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid path encoding' }));
+      sendJson(res, 400, { error: 'Invalid path encoding' });
       return;
     }
-    await serveRawFile(req, res, rawPath);
+    await serveFile(req, res, rawPath);
     return;
   }
 
   if (url.pathname === '/api/file') {
     const filePath = url.searchParams.get('path');
     if (!filePath) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path parameter' }));
+      sendJson(res, 400, { error: 'Missing path parameter' });
       return;
     }
 
-    const resolved = await safePath(filePath);
-    if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
-      return;
-    }
-
-    // Line-range parameters (optional — omit for full file)
+    // Line-range parameters (optional — omit for the full file). Offsets are
+    // 0-based; `limit` defaults to 1000 lines.
     const offsetParam = url.searchParams.get('offset');
     const limitParam = url.searchParams.get('limit');
-    const hasRange = offsetParam !== null || limitParam !== null;
-
-    try {
-      const fileStat = await stat(resolved);
-      const mtime = fileStat.mtime.toISOString();
-      const ext = extname(resolved).toLowerCase();
-
-      if (IMAGE_EXTENSIONS.has(ext)) {
-        const content = await readFile(resolved);
-        const mime = IMAGE_MIME[ext] || 'application/octet-stream';
-        res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'max-age=5', 'X-File-Mtime': mtime, ...documentSandboxHeaders(ext) });
-        res.end(content);
-      } else if (VIDEO_EXTENSIONS.has(ext)) {
-        const mime = VIDEO_MIME[ext] || 'application/octet-stream';
-        streamWithRange(req, res, resolved, fileStat, { 'Content-Type': mime, 'X-File-Mtime': mtime });
-      } else if (PDF_EXTENSIONS.has(ext)) {
-        streamWithRange(req, res, resolved, fileStat, pdfHeaders(res, mtime));
-      } else if (OFFICE_EXTENSIONS.has(ext)) {
-        if (fileStat.isDirectory()) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Cannot stream package directory: ${filePath}` }));
-          return;
-        }
-        const mime = OFFICE_MIME[ext] || 'application/octet-stream';
-        res.writeHead(200, {
-          'Content-Type': mime,
-          'Content-Length': String(fileStat.size),
-          'Cache-Control': 'no-store',
-          'X-File-Mtime': mtime,
-        });
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        const stream = createReadStream(resolved);
-        stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
-        res.on('close', () => stream.destroy());
-        stream.pipe(res);
-      } else if (hasRange) {
-        // Streaming line-range read — never loads the full file into memory
-        const offset = Math.max(0, parseInt(offsetParam || '0', 10) || 0);
-        const limit = Math.max(1, parseInt(limitParam || '1000', 10) || 1000);
-        const records = url.searchParams.get('records') === '1' && ['.csv', '.tsv'].includes(ext);
-        const { lines, totalLines } = records
-          ? await readCsvRecords(resolved, offset, limit)
-          : await readLineRange(resolved, offset, limit);
-
-        const headers = {
-          'Content-Type': 'text/plain; charset=utf-8',
-          'X-File-Mtime': mtime,
-          'X-Total-Lines': String(totalLines),
-          'X-Chunk-Offset': String(offset),
-          'X-Chunk-Limit': String(limit),
-          'X-Has-More': String(offset + lines.length < totalLines),
-          'Access-Control-Expose-Headers': 'X-File-Mtime, X-Total-Lines, X-Chunk-Offset, X-Chunk-Limit, X-Has-More',
-        };
-        res.writeHead(200, headers);
-        res.end(lines.join('\n'));
-      } else {
-        const content = await readFileText(resolved);
-        res.writeHead(200, { 'Content-Type': TEXT_MIME[ext] || 'text/plain; charset=utf-8', 'X-File-Mtime': mtime, ...documentSandboxHeaders(ext) });
-        res.end(content);
-      }
-    } catch {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'File not found' }));
-    }
+    const lineRange = offsetParam === null && limitParam === null ? null : {
+      offset: Math.max(0, parseInt(offsetParam || '0', 10) || 0),
+      limit: Math.max(1, parseInt(limitParam || '1000', 10) || 1000),
+      records: url.searchParams.get('records') === '1',
+    };
+    await serveFile(req, res, filePath, lineRange);
     return;
   }
 
@@ -2143,26 +2076,23 @@ const server = createServer(async (req, res) => {
     const filePath = url.searchParams.get('path');
     const query = url.searchParams.get('q');
     if (!filePath || !query) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path or q parameter' }));
+      sendJson(res, 400, { error: 'Missing path or q parameter' });
       return;
     }
     const resolved = await safePath(filePath);
     if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
+      sendJson(res, 403, { error: 'Access denied' });
       return;
     }
     const ext = extname(resolved).toLowerCase();
     if (isBinaryExt(ext)) {
-      res.writeHead(415, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Search is not supported for binary file type: ${ext}` }));
+      sendJson(res, 415, { error: `Search is not supported for binary file type: ${ext}` });
       return;
     }
     try {
       const offset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10) || 0);
       const limit = Math.max(1, parseInt(url.searchParams.get('limit') || '1000', 10) || 1000);
-      const records = url.searchParams.get('records') === '1' && ['.csv', '.tsv'].includes(ext);
+      const records = url.searchParams.get('records') === '1' && CSV_EXTENSIONS.has(ext);
       const { matches, totalMatches, totalLines, headerLine } = records
         ? await readCsvRecords(resolved, offset, limit, query)
         : await searchFileLines(resolved, query, offset, limit);
@@ -2175,8 +2105,7 @@ const server = createServer(async (req, res) => {
       });
       res.end(body);
     } catch {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Search failed' }));
+      sendJson(res, 500, { error: 'Search failed' });
     }
     return;
   }
@@ -2196,8 +2125,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/info') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({
+    sendJson(res, 200, {
       root: basename(targetDir),
       rootPath: targetDir,
       initialFile,
@@ -2207,7 +2135,7 @@ const server = createServer(async (req, res) => {
         maxSizeBytes: remoteMaxSize,
         insecureTls: remoteInsecureTls,
       },
-    }));
+    });
     return;
   }
 
@@ -2290,14 +2218,12 @@ const server = createServer(async (req, res) => {
 
   if (url.pathname === '/api/remote') {
     if (!remoteEnabled) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Remote URLs are disabled on this server (--no-remote)' }));
+      sendJson(res, 403, { error: 'Remote URLs are disabled on this server (--no-remote)' });
       return;
     }
     const rawUrl = url.searchParams.get('url');
     if (!rawUrl) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing url parameter' }));
+      sendJson(res, 400, { error: 'Missing url parameter' });
       return;
     }
 
@@ -2308,8 +2234,7 @@ const server = createServer(async (req, res) => {
     });
 
     if (result.status !== 200) {
-      res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: result.error }));
+      sendJson(res, result.status, { error: result.error });
       return;
     }
 
@@ -2322,143 +2247,23 @@ const server = createServer(async (req, res) => {
     // and any site can navigate the user here, so never let it run as a
     // document on this origin. PDFs keep the default policy: the browser's
     // PDF viewer refuses sandboxed documents and cannot script the origin.
-    const mediaType = String(result.contentType).split(';')[0].trim().toLowerCase();
-    if (mediaType !== 'application/pdf') headers['Content-Security-Policy'] = 'sandbox';
+    if (normalizeContentType(String(result.contentType)) !== 'application/pdf') headers['Content-Security-Policy'] = 'sandbox';
     if (result.lastModified) headers['X-File-Mtime'] = result.lastModified;
     res.writeHead(200, headers);
     res.end(result.body);
     return;
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/open') {
-    if (!isTrustedOpenRequest(req)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Only same-origin localhost open requests are allowed' }));
-      return;
-    }
-
-    let data;
-    try {
-      data = await readJsonRequestBody(req);
-    } catch (err) {
-      res.writeHead(err.status || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Invalid request body' }));
-      return;
-    }
-
-    const reqPath = typeof data?.path === 'string' ? data.path : '';
-    if (!reqPath) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path' }));
-      return;
-    }
-
-    const resolved = await safePath(reqPath);
-    if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
-      return;
-    }
-
-    try {
-      const s = await stat(resolved);
-      const ext = extname(resolved).toLowerCase();
-      const isSupportedPackageDir = s.isDirectory() && OFFICE_EXTENSIONS.has(ext);
-      if (!s.isFile() && !isSupportedPackageDir) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Not a file: ${reqPath}` }));
-        return;
-      }
-      if (!isSupportedFilename(basename(resolved))) {
-        res.writeHead(415, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Unsupported file type: ${reqPath}` }));
-        return;
-      }
-
-      const spec = getOpenCommand(resolved);
-      if (!spec) {
-        res.writeHead(501, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Opening files is not supported on ${process.platform}` }));
-        return;
-      }
-
-      if (!data?.dryRun) await launchDefaultApp(resolved);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        ok: true,
-        path: reqPath,
-        platform: process.platform,
-        opener: spec.command,
-        dryRun: Boolean(data?.dryRun),
-      }));
-    } catch (err) {
-      res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Failed to open file' }));
-    }
-    return;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/reveal') {
-    if (!isTrustedOpenRequest(req)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Only same-origin localhost reveal requests are allowed' }));
-      return;
-    }
-
-    let data;
-    try {
-      data = await readJsonRequestBody(req);
-    } catch (err) {
-      res.writeHead(err.status || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Invalid request body' }));
-      return;
-    }
-
-    // `path` is a directory relative to the served root; '' means the root itself.
-    const reqPath = typeof data?.path === 'string' ? data.path : '';
-    const resolved = await safePath(reqPath);
-    if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
-      return;
-    }
-
-    try {
-      const s = await stat(resolved);
-      if (!s.isDirectory()) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Not a directory: ${reqPath}` }));
-        return;
-      }
-
-      const spec = getOpenCommand(resolved);
-      if (!spec) {
-        res.writeHead(501, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Opening folders is not supported on ${process.platform}` }));
-        return;
-      }
-
-      if (!data?.dryRun) await launchDefaultApp(resolved);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        ok: true,
-        path: reqPath,
-        platform: process.platform,
-        opener: spec.command,
-        dryRun: Boolean(data?.dryRun),
-      }));
-    } catch (err) {
-      res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Failed to open folder' }));
-    }
+  // Hand a served file (/api/open) or folder (/api/reveal) to the OS opener.
+  if (req.method === 'POST' && (url.pathname === '/api/open' || url.pathname === '/api/reveal')) {
+    await handleOsOpenRequest(req, res, url.pathname === '/api/open' ? OPEN_FILE : REVEAL_FOLDER);
     return;
   }
 
   if (url.pathname === '/api/search') {
     const query = url.searchParams.get('q');
     if (!query) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing q parameter' }));
+      sendJson(res, 400, { error: 'Missing q parameter' });
       return;
     }
 
@@ -2480,15 +2285,13 @@ const server = createServer(async (req, res) => {
       const redosProne = /(\.\*){3,}/.test(query)
         || /\([^)]*[|*+][^)]*\)\s*[*+{]/.test(query);
       if (query.length > 200 || redosProne) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Regex pattern too complex' }));
+        sendJson(res, 400, { error: 'Regex pattern too complex' });
         return;
       }
       try {
         matcher = new RegExp(query, 'i');
       } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid regex pattern' }));
+        sendJson(res, 400, { error: 'Invalid regex pattern' });
         return;
       }
     } else {
@@ -2522,7 +2325,7 @@ const server = createServer(async (req, res) => {
         // the single-threaded event loop for seconds and freeze every
         // other request — skip anything above the cap.
         const st = await scanStat(fullPath, { bigint: true });
-        if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+        if (st.size > MAX_SCAN_FILE_BYTES) return null;
         if (plainQueryBytes !== null) {
           // Unchanged file whose lowercased text is known not to contain the
           // query: the read below would be skipped anyway.
@@ -2602,11 +2405,9 @@ const server = createServer(async (req, res) => {
     try {
       await forEachOrdered(walkServedFiles(targetDir), SCAN_CONCURRENCY, loadSearchFile, matchSearchFile);
       if (results.length < 100 && !clientGone) await flushRegexBatch();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(results));
+      sendJson(res, 200, results);
     } catch (err) {
-      res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.status ? err.message : 'Internal server error' }));
+      sendJson(res, err.status || 500, { error: err.status ? err.message : 'Internal server error' });
     } finally {
       await regexSearch?.close();
     }
@@ -2616,8 +2417,7 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/album' || url.pathname === '/api/gallery') {
     const dirParam = url.searchParams.get('path');
     if (!dirParam) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path parameter' }));
+      sendJson(res, 400, { error: 'Missing path parameter' });
       return;
     }
     refreshDocviewIgnore();
@@ -2637,8 +2437,7 @@ const server = createServer(async (req, res) => {
       if (kindParam === 'image') { wantVideo = false; }
       else if (kindParam === 'video') { wantImage = false; }
       else if (kindParam !== 'all') {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Invalid kind: ${kindParam} (expected image|video|all)` }));
+        sendJson(res, 400, { error: `Invalid kind: ${kindParam} (expected image|video|all)` });
         return;
       }
     } else {
@@ -2648,21 +2447,18 @@ const server = createServer(async (req, res) => {
 
     const resolved = await safePath(dirParam);
     if (!resolved) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Access denied' }));
+      sendJson(res, 403, { error: 'Access denied' });
       return;
     }
 
     try {
       const dirStat = await stat(resolved);
       if (!dirStat.isDirectory()) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Path is not a directory' }));
+        sendJson(res, 400, { error: 'Path is not a directory' });
         return;
       }
     } catch {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Directory not found' }));
+      sendJson(res, 404, { error: 'Directory not found' });
       return;
     }
 
@@ -2692,11 +2488,10 @@ const server = createServer(async (req, res) => {
           const isImage = IMAGE_EXTENSIONS.has(ext);
           const isVideo = VIDEO_EXTENSIONS.has(ext);
           if ((wantImage && isImage) || (wantVideo && isVideo)) {
-            const relPath = relative(targetDir, fullPath).replace(/\\/g, '/');
             try {
               const s = await stat(fullPath);
               items.push({
-                path: relPath,
+                path: mediaRel,
                 name: entry.name,
                 size: s.size,
                 mtime: s.mtime.toISOString(),
@@ -2714,18 +2509,16 @@ const server = createServer(async (req, res) => {
       const items = [];
       const truncated = await collectMedia(resolved, items);
       const relDir = relative(targetDir, resolved).replace(/\\/g, '/') || '.';
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       if (isGallery) {
-        res.end(JSON.stringify({ root: relDir, dir: relDir, total: items.length, truncated, items }));
+        sendJson(res, 200, { dir: relDir, total: items.length, truncated, items });
       } else {
         // Legacy /api/album shape — strip `kind` from each entry so existing
         // clients see the exact same payload they did before video support.
         const images = items.map(({ kind: _kind, ...rest }) => rest);
-        res.end(JSON.stringify({ dir: relDir, total: images.length, truncated, images }));
+        sendJson(res, 200, { dir: relDir, total: images.length, truncated, images });
       }
     } catch {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Internal server error' }));
+      sendJson(res, 500, { error: 'Internal server error' });
     }
     return;
   }
@@ -2775,20 +2568,18 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/backlinks') {
     const targetPath = url.searchParams.get('path');
     if (!targetPath) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing path parameter' }));
+      sendJson(res, 400, { error: 'Missing path parameter' });
       return;
     }
 
     refreshDocviewIgnore();
-    const MARKDOWN_LIKE = new Set(['.md', '.markdown', '.mdx', '.txt']);
     const targetName = basename(targetPath);
     const backlinks = [];
 
     // Link destinations (with their line) per file, cached against the
     // file's identity; matching against this target stays per request.
     async function loadLinks({ name, fullPath, relPath }) {
-      if (!MARKDOWN_LIKE.has(extname(name).toLowerCase())) return null;
+      if (!MARKDOWN_EXTENSIONS.has(extname(name).toLowerCase())) return null;
       if (relPath === targetPath) return null;
       try {
         // Same guard as /api/search: running the link regex over a
@@ -2796,7 +2587,7 @@ const server = createServer(async (req, res) => {
         // server for every client. Backlinks from such files aren't
         // worth that; skip them.
         const st = await scanStat(fullPath, { bigint: true });
-        if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+        if (st.size > MAX_SCAN_FILE_BYTES) return null;
         const cached = fileCache.get(fullPath, st, 'backlinkLinks');
         if (cached !== undefined) return cached;
         const links = extractBacklinkCandidates(await scanReadFileText(fullPath), relPath);
@@ -2823,11 +2614,9 @@ const server = createServer(async (req, res) => {
 
     try {
       await forEachOrdered(walkServedFiles(targetDir), SCAN_CONCURRENCY, loadLinks, collectBacklink);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(backlinks));
+      sendJson(res, 200, backlinks);
     } catch {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Internal server error' }));
+      sendJson(res, 500, { error: 'Internal server error' });
     }
     return;
   }
@@ -2842,20 +2631,17 @@ const server = createServer(async (req, res) => {
       data = await readJsonRequestBody(req, MAX_BODY);
     } catch (err) {
       if (req.aborted) { res.destroy(); return; }
-      res.writeHead(err.status || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Invalid JSON' }));
+      sendJson(res, err.status || 400, { error: err.message || 'Invalid JSON' });
       return;
     }
 
     const paths = Array.isArray(data?.paths) ? data.paths : null;
     if (!paths || paths.length === 0) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing paths' }));
+      sendJson(res, 400, { error: 'Missing paths' });
       return;
     }
     if (paths.length > MAX_FILES) {
-      res.writeHead(413, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Too many files (max ${MAX_FILES})` }));
+      sendJson(res, 413, { error: `Too many files (max ${MAX_FILES})` });
       return;
     }
 
@@ -2867,27 +2653,23 @@ const server = createServer(async (req, res) => {
       if (typeof reqPath !== 'string' || !reqPath) continue;
       const resolved = await safePath(reqPath);
       if (!resolved) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Access denied: ${reqPath}` }));
+        sendJson(res, 403, { error: `Access denied: ${reqPath}` });
         return;
       }
       const ext = extname(resolved).toLowerCase();
       if (!IMAGE_EXTENSIONS.has(ext) && !VIDEO_EXTENSIONS.has(ext)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Unsupported file type: ${reqPath}` }));
+        sendJson(res, 400, { error: `Unsupported file type: ${reqPath}` });
         return;
       }
       try {
         const s = await stat(resolved);
         if (!s.isFile()) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Not a file: ${reqPath}` }));
+          sendJson(res, 400, { error: `Not a file: ${reqPath}` });
           return;
         }
         totalBytes += s.size;
         if (totalBytes > MAX_TOTAL_BYTES) {
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Total size exceeds ${MAX_TOTAL_BYTES} bytes` }));
+          sendJson(res, 413, { error: `Total size exceeds ${MAX_TOTAL_BYTES} bytes` });
           return;
         }
         const content = await readFile(resolved);
@@ -2905,15 +2687,13 @@ const server = createServer(async (req, res) => {
         usedNames.add(name);
         entries.push({ name, data: content });
       } catch {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `File not found: ${reqPath}` }));
+        sendJson(res, 404, { error: `File not found: ${reqPath}` });
         return;
       }
     }
 
     if (entries.length === 0) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'No valid files to archive' }));
+      sendJson(res, 400, { error: 'No valid files to archive' });
       return;
     }
 
@@ -2938,15 +2718,13 @@ const server = createServer(async (req, res) => {
       data = await readJsonRequestBody(req, MAX_BODY);
     } catch (err) {
       if (req.aborted) { res.destroy(); return; }
-      res.writeHead(err.status || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Invalid JSON' }));
+      sendJson(res, err.status || 400, { error: err.message || 'Invalid JSON' });
       return;
     }
 
     const { type, source } = data ?? {};
     if (typeof type !== 'string' || typeof source !== 'string' || !type || !source) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Missing type or source' }));
+      sendJson(res, 400, { error: 'Missing type or source' });
       return;
     }
 
@@ -2965,8 +2743,7 @@ const server = createServer(async (req, res) => {
       'svgbob',
     ]);
     if (!ALLOWED_DIAGRAM_TYPES.has(type)) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: `Unsupported diagram type: ${type}` }));
+      sendJson(res, 400, { error: `Unsupported diagram type: ${type}` });
       return;
     }
 
@@ -2992,12 +2769,10 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
         res.end(svg);
       } else {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Diagram rendering failed' }));
+        sendJson(res, 502, { error: 'Diagram rendering failed' });
       }
     } catch {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Diagram service unavailable' }));
+      sendJson(res, 503, { error: 'Diagram service unavailable' });
     }
     return;
   }
@@ -3052,18 +2827,12 @@ function isWatchIgnored(path, stats) {
   // broadcast names from) a tree every other API refuses to expose. Stat-less
   // calls cover event paths beneath a link; real files and dirs need no check.
   if ((!stats || stats.isSymbolicLink()) && resolvesOutsideRoot(path)) return true;
-  const segments = rel.split(sep);
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    const isDirectory = i < segments.length - 1 || stats?.isDirectory();
-    if (isDirectory && (seg.startsWith('.') || DEFAULT_IGNORED_DIRS.has(seg))) return true;
-  }
-  return matchesIgnorePattern(basename(rel), rel);
+  // An event path can arrive before chokidar has pruned its parent directory.
+  return isSkippedPath(rel, Boolean(stats?.isDirectory()));
 }
 
 function isWatchTarget(relPath) {
-  const name = basename(relPath).toLowerCase();
-  return isSupportedFilename(name);
+  return isSupportedFilename(basename(relPath));
 }
 
 const watcher = chokidar.watch(singleFile ? join(targetDir, initialFile) : targetDir, {
