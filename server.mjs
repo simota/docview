@@ -11,7 +11,9 @@ import chokidar from 'chokidar';
 import Papa from 'papaparse';
 import { createRegexSearch } from './lib/server-regex.mjs';
 import { hasUtf8Bom, detectEncoding, decodeTextBuffer } from './lib/text-decode.mjs';
-import { mapWithConcurrency } from './lib/concurrency.mjs';
+import { mapWithConcurrency, forEachOrdered } from './lib/concurrency.mjs';
+import { FileDerivedCache } from './lib/file-cache.mjs';
+import { scanStat, scanReaddir, scanReadFile } from './lib/adaptive-fs.mjs';
 import {
   parseDimensions, buildDimensions, parsePngTextChunksFromFile,
   extractExif, extractPngColorInfo, detectAiProvenance,
@@ -132,6 +134,11 @@ process.on('unhandledRejection', (err) => reportAndExit(err instanceof Error ? e
 
 async function readFileText(filePath) {
   return decodeTextBuffer(await readFile(filePath));
+}
+
+/** readFileText for whole-tree scans (see lib/adaptive-fs.mjs). */
+async function scanReadFileText(filePath) {
+  return decodeTextBuffer(await scanReadFile(filePath));
 }
 
 /**
@@ -407,6 +414,21 @@ const SEARCH_CONTEXT_LINES = 20;
 // Largest file the directory-wide full-text search will read whole. Bigger
 // files are skipped so a huge fixture can't block the event loop (see searchDir).
 const MAX_SEARCH_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_SEARCH_FILE_BYTES_BIG = BigInt(MAX_SEARCH_FILE_BYTES);
+
+// Whole-corpus scans (search, backlinks, link check) read this many files
+// concurrently; results are still consumed in walk order.
+const SCAN_CONCURRENCY = 16;
+// Regex search sends files to its worker in batches of this size.
+const REGEX_BATCH_FILES = 64;
+const REGEX_BATCH_CHARS = 2 * 1024 * 1024;
+// Values derived from file contents (lowercased text for search, links for
+// backlinks / link check), re-validated by stat on every use. The budget
+// holds a ~200 MB text corpus (about 60k notes of ~3.4 KB); files beyond it
+// are simply read on every scan as before.
+const FILE_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+const fileCache = new FileDerivedCache(FILE_CACHE_MAX_BYTES);
+const utf8Encoder = new TextEncoder();
 const REDACTED = '[REDACTED]';
 const SECRET_KEY_RE =
   /(?:^|[_\-\s.])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|authorization|auth[_-]?token|bearer|cookie|session)(?:$|[_\-\s.])/i;
@@ -1111,7 +1133,7 @@ const TREE_STAT_CONCURRENCY = 8;
  * --single only the served file is listed, and nothing below the root.
  */
 async function listDir(dir) {
-  if (!singleFile) return readdir(dir, { withFileTypes: true });
+  if (!singleFile) return scanReaddir(dir, { withFileTypes: true });
   if (dir !== targetDir) return [];
   // lstat instead of readdir: Stats has the same isDirectory/isSymbolicLink
   // methods as a Dirent, and the sibling count no longer matters.
@@ -1122,13 +1144,49 @@ async function listDir(dir) {
   }
 }
 
-async function buildTree(dir, base = dir) {
+/**
+ * Absolute and served-root-relative ('/'-separated) paths of the readdir
+ * entry `name` in `dir`, where `relDir` is `dir` relative to the root ('' for
+ * the root). Identical to join(dir, name) and
+ * relative(targetDir, …).replace(/\\/g, '/') — `dir` is already normalized
+ * and entry names contain no path separator — without re-normalizing the
+ * whole path for every entry of a large tree.
+ */
+function childPaths(dir, relDir, name) {
+  const fullPath = dir.endsWith(sep) ? dir + name : dir + sep + name;
+  const relName = name.includes('\\') ? name.replace(/\\/g, '/') : name;
+  return { fullPath, relPath: relDir ? `${relDir}/${relName}` : relName };
+}
+
+/**
+ * Every non-directory entry below `dir` that the full-text scanners consider
+ * (symlinks escaping the root, ignored dirs and ignored files are skipped),
+ * depth-first in readdir order. Lazy: directories are listed only as the
+ * consumer gets to them, so an early stop also stops the walk.
+ */
+async function* walkServedFiles(dir, relDir = '') {
   const entries = await listDir(dir);
-  const items = await mapWithConcurrency(entries, TREE_STAT_CONCURRENCY, (entry) => buildTreeEntry(entry, dir, base));
+  for (const entry of entries) {
+    const { fullPath, relPath } = childPaths(dir, relDir, entry.name);
+    if (entry.isSymbolicLink() && !await safePath(relPath)) continue;
+    if (entry.isDirectory()) {
+      if (shouldSkipDir(entry.name, relPath)) continue;
+      yield* walkServedFiles(fullPath, relPath);
+    } else {
+      if (shouldSkipFile(entry.name, relPath)) continue;
+      yield { name: entry.name, fullPath, relPath };
+    }
+  }
+}
+
+/** Tree of `dir` (the served root, or a directory at root-relative `relDir`). */
+async function buildTree(dir, relDir = '') {
+  const entries = await listDir(dir);
+  const items = await mapWithConcurrency(entries, TREE_STAT_CONCURRENCY, (entry) => buildTreeEntry(entry, dir, relDir));
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (item && item.type === 'dir') {
-      const children = await buildTree(join(dir, entries[i].name), base);
+      const children = await buildTree(childPaths(dir, relDir, entries[i].name).fullPath, item.path);
       if (children.length > 0) item.children = children;
       else items[i] = null;
     }
@@ -1148,9 +1206,8 @@ async function buildTree(dir, base = dir) {
  * Tree item for one directory entry, or null when it is not listed.
  * Directories come back without `children`; buildTree walks them afterwards.
  */
-async function buildTreeEntry(entry, dir, base) {
-  const fullPath = join(dir, entry.name);
-  const relPath = relative(base, fullPath).replace(/\\/g, '/');
+async function buildTreeEntry(entry, dir, relDir) {
+  const { fullPath, relPath } = childPaths(dir, relDir, entry.name);
   if (entry.isSymbolicLink() && !await safePath(relPath)) return null;
 
   if (entry.isDirectory()) {
@@ -1159,7 +1216,7 @@ async function buildTreeEntry(entry, dir, base) {
       let size;
       let mtime;
       try {
-        const st = await stat(fullPath);
+        const st = await scanStat(fullPath);
         size = st.size;
         mtime = st.mtime.toISOString();
       } catch {
@@ -1176,7 +1233,7 @@ async function buildTreeEntry(entry, dir, base) {
     let size;
     let mtime;
     try {
-      const st = await stat(fullPath);
+      const st = await scanStat(fullPath);
       size = st.size;
       mtime = st.mtime.toISOString();
     } catch {
@@ -1206,6 +1263,60 @@ async function safePath(reqPath) {
     if (err && err.code === 'ENOENT') return resolved;
     return null;
   }
+}
+
+/**
+ * Resolve one link for /api/backlinks, mirroring the viewer: Markdown
+ * destinations resolve like URLs against the source file and are
+ * percent-decoded (resolveDocumentResource), and wiki links default to `.md`.
+ * Only unqualified wiki links also match by name in any folder (`byName`).
+ * Null for external links and destinations that cannot be resolved.
+ */
+function resolveBacklinkCandidate(link, sourcePath, isWiki) {
+  let dest = link.trim();
+  if (isWiki) {
+    dest = dest.split(/[?#]/)[0].trim();
+    if (dest && !(dest.split('/').pop() || '').includes('.')) dest += '.md';
+  } else if (dest.startsWith('<')) {
+    const close = dest.indexOf('>');
+    dest = dest.slice(1, close === -1 ? undefined : close);
+  } else {
+    dest = dest.split(/\s/)[0]; // drop an optional "title"
+  }
+  if (!dest || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(dest)) return null;
+  try {
+    const base = sourcePath.split('/').map(encodeURIComponent).join('/');
+    const resolved = decodeURIComponent(new URL(dest, `https://docview.invalid/${base}`).pathname.slice(1));
+    // `sub%2Fnotes` names a folder just like `sub/notes` once decoded.
+    const qualified = decodeURIComponent(dest).includes('/');
+    return { resolved, name: basename(resolved), byName: isWiki && !qualified };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every inline Markdown link and wiki link in `content` (a file at
+ * `sourcePath`) that resolves inside the served tree, in source order, with
+ * its 1-based line — what /api/backlinks matches against a target. Depends
+ * only on the file, so it is cached per file version.
+ */
+function extractBacklinkCandidates(content, sourcePath) {
+  const linkRegex = /\[(?:[^\]]*)\]\(([^)]+)\)|\[\[([^\]|]+)(?:\|[^\]]*?)?\]\]/g;
+  const out = [];
+  let line = 1;
+  let counted = 0;
+  let match;
+  while ((match = linkRegex.exec(content)) !== null) {
+    const isWiki = match[1] === undefined;
+    const candidate = resolveBacklinkCandidate(isWiki ? match[2] : match[1], sourcePath, isWiki);
+    if (!candidate) continue;
+    for (let i = content.indexOf('\n', counted); i !== -1 && i < match.index; i = content.indexOf('\n', i + 1)) line++;
+    counted = match.index;
+    candidate.line = line;
+    out.push(candidate);
+  }
+  return out;
 }
 
 // --- Link check ---
@@ -1267,26 +1378,42 @@ function resolveLinkTarget(dest, sourcePath) {
   }
 }
 
+/** Links of a Markdown document (code blanked out) with their 1-based line. */
+function extractMarkdownLinksWithLines(content) {
+  const text = stripMarkdownCode(content.replace(/\r\n?/g, '\n'));
+  const lineStarts = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  const lineOf = (index) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= index) lo = mid; else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  return extractMarkdownLinks(text).map((l) => ({ raw: l.raw, dest: l.dest, kind: l.kind, line: lineOf(l.index) }));
+}
+
 async function checkLinks(scope) {
   refreshDocviewIgnore();
   const docs = [];
   const nameIndex = new Map(); // basename -> [relPath]
   let truncated = false;
 
-  async function walk(dir) {
+  async function walk(dir, relDir) {
     let entries;
     try { entries = await listDir(dir); } catch { return; }
     for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-      const rel = relative(targetDir, fullPath).replace(/\\/g, '/');
+      const { fullPath, relPath: rel } = childPaths(dir, relDir, entry.name);
       if (entry.isSymbolicLink() && !await safePath(rel)) continue;
       let isDir = entry.isDirectory();
       if (entry.isSymbolicLink()) {
-        try { isDir = (await stat(fullPath)).isDirectory(); } catch { continue; }
+        try { isDir = (await scanStat(fullPath)).isDirectory(); } catch { continue; }
       }
       if (isDir) {
         if (shouldSkipDir(entry.name, rel)) continue;
-        await walk(fullPath);
+        await walk(fullPath, rel);
       } else {
         if (shouldSkipFile(entry.name, rel)) continue;
         const list = nameIndex.get(entry.name) || [];
@@ -1299,7 +1426,7 @@ async function checkLinks(scope) {
       }
     }
   }
-  await walk(targetDir);
+  await walk(targetDir, '');
 
   const existsCache = new Map();
   async function exists(relPath) {
@@ -1307,7 +1434,7 @@ async function checkLinks(scope) {
     let ok = false;
     const resolved = await safePath(relPath);
     if (resolved) {
-      try { await stat(resolved); ok = true; } catch { ok = false; }
+      try { await scanStat(resolved); ok = true; } catch { ok = false; }
     }
     existsCache.set(relPath, ok);
     return ok;
@@ -1316,26 +1443,27 @@ async function checkLinks(scope) {
   const broken = [];
   let totalLinks = 0;
   docs.sort((a, b) => a.rel.localeCompare(b.rel));
-  for (const doc of docs) {
-    let content;
+  // Documents load (and parse) concurrently; broken links are still checked
+  // and collected in sorted document order, so the cap cuts at the same place.
+  async function loadDocLinks(doc) {
     try {
-      const st = await stat(doc.fullPath);
-      if (st.size > MAX_SEARCH_FILE_BYTES) continue;
-      content = await readFileText(doc.fullPath);
-    } catch { continue; }
-    const text = stripMarkdownCode(content.replace(/\r\n?/g, '\n'));
-    const lineStarts = [0];
-    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
-    const lineOf = (index) => {
-      let lo = 0;
-      let hi = lineStarts.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (lineStarts[mid] <= index) lo = mid; else hi = mid - 1;
-      }
-      return lo + 1;
-    };
-    for (const link of extractMarkdownLinks(text)) {
+      const st = await scanStat(doc.fullPath, { bigint: true });
+      if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+      const cached = fileCache.get(doc.fullPath, st, 'checkLinks');
+      if (cached !== undefined) return cached;
+      const links = extractMarkdownLinksWithLines(await scanReadFileText(doc.fullPath));
+      let size = 64;
+      for (const l of links) size += 64 + (l.raw.length + l.dest.length) * 2;
+      fileCache.set(doc.fullPath, st, 'checkLinks', links, size);
+      return links;
+    } catch {
+      return null;
+    }
+  }
+
+  async function checkDoc(links, doc) {
+    if (!links) return true;
+    for (const link of links) {
       const target = resolveLinkTarget(link.dest, doc.rel);
       if (target === null) continue;
       totalLinks++;
@@ -1345,7 +1473,7 @@ async function checkLinks(scope) {
       if (!reason) continue;
       const item = {
         source: doc.rel,
-        line: lineOf(link.index),
+        line: link.line,
         kind: link.kind,
         link: link.kind === 'wiki' ? link.raw : link.dest,
         target: target ?? null,
@@ -1357,10 +1485,12 @@ async function checkLinks(scope) {
         item.suggestions = candidates.filter((c) => c !== target).slice(0, 3);
       }
       broken.push(item);
-      if (broken.length >= LINK_CHECK_MAX_BROKEN) { truncated = true; break; }
+      if (broken.length >= LINK_CHECK_MAX_BROKEN) { truncated = true; return false; }
     }
-    if (broken.length >= LINK_CHECK_MAX_BROKEN) break;
+    return true;
   }
+
+  await forEachOrdered(docs, SCAN_CONCURRENCY, loadDocLinks, checkDoc);
   return { scope: scope || '', scannedFiles: docs.length, totalLinks, broken, truncated };
 }
 
@@ -2369,62 +2499,109 @@ const server = createServer(async (req, res) => {
     // contains the query (lowercasing is per character, and line breaks are
     // not cased), so files without it skip the per-line split and scan.
     const plainQuery = useRegex ? null : query.toLowerCase();
+    // UTF-8 is self-synchronising, so for a well-formed query a byte match in
+    // the UTF-8 of the lowercased text exists exactly when the string match
+    // does (a lone surrogate in the file encodes as U+FFFD and can only cause
+    // a false positive, which the full check below then rejects).
+    const plainQueryBytes = plainQuery !== null && plainQuery.isWellFormed() ? Buffer.from(plainQuery, 'utf8') : null;
     const regexSearch = useRegex ? createRegexSearch(query) : null;
 
-    async function searchDir(dir) {
-      if (results.length >= 100) return;
-      const entries = await listDir(dir);
-      for (const entry of entries) {
-        if (results.length >= 100) return;
-        const fullPath = join(dir, entry.name);
-        const relPath = relative(targetDir, fullPath).replace(/\\/g, '/');
-        if (entry.isSymbolicLink() && !await safePath(relPath)) continue;
-        if (entry.isDirectory()) {
-          if (shouldSkipDir(entry.name, relPath)) continue;
-          await searchDir(fullPath);
-        } else {
-          if (shouldSkipFile(entry.name, relPath)) continue;
-          const ext = extname(entry.name).toLowerCase();
-          if (isSupportedFilename(entry.name) && !isBinaryExt(ext)) {
-            try {
-              // Full-text search reads the whole file and splits it in memory.
-              // A multi-hundred-MB file (e.g. a benchmark fixture) would block
-              // the single-threaded event loop for seconds and freeze every
-              // other request — skip anything above the cap.
-              const st = await stat(fullPath);
-              if (st.size > MAX_SEARCH_FILE_BYTES) continue;
-              const content = await readFileText(fullPath);
-              if (plainQuery !== null && !content.toLowerCase().includes(plainQuery)) continue;
-              // CRLF files would otherwise keep a trailing \r on every line,
-              // which breaks `$` anchors and leaks into the result text.
-              const lines = content.split(/\r?\n/);
-              const matchingLines = regexSearch
-                ? new Set(await regexSearch.findMatches(lines, 100 - results.length))
-                : null;
-              for (let i = 0; i < lines.length && results.length < 100; i++) {
-                if (matchingLines ? matchingLines.has(i) : matcher.test(lines[i])) {
-                  const start = Math.max(0, i - contextLines);
-                  const end = Math.min(lines.length, i + contextLines + 1);
-                  results.push({
-                    path: relative(targetDir, fullPath).replace(/\\/g, '/'),
-                    line: i + 1,
-                    text: secretSafe ? maskSecrets(lines[i]) : lines[i],
-                    contextStartLine: start + 1,
-                    contextLines: secretSafe ? lines.slice(start, end).map(maskSecrets) : lines.slice(start, end),
-                  });
-                }
-              }
-            } catch (err) {
-              if (err.regexSearch) throw err;
-              // Skip unreadable files
-            }
+    // A response closing before it was sent means the client aborted (e.g. a
+    // newer query superseded this one): stop scanning for nobody.
+    let clientGone = false;
+    res.on('close', () => { clientGone = true; });
+
+    // Files are read SCAN_CONCURRENCY at a time but matched strictly in walk
+    // order, so results (and where the 100-result cap cuts) are unchanged.
+    async function loadSearchFile({ name, fullPath }) {
+      const ext = extname(name).toLowerCase();
+      if (!isSupportedFilename(name) || isBinaryExt(ext)) return null;
+      try {
+        // Full-text search reads the whole file and splits it in memory.
+        // A multi-hundred-MB file (e.g. a benchmark fixture) would block
+        // the single-threaded event loop for seconds and freeze every
+        // other request — skip anything above the cap.
+        const st = await scanStat(fullPath, { bigint: true });
+        if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+        if (plainQueryBytes !== null) {
+          // Unchanged file whose lowercased text is known not to contain the
+          // query: the read below would be skipped anyway.
+          const cached = fileCache.get(fullPath, st, 'lowerUtf8');
+          if (cached !== undefined && cached.indexOf(plainQueryBytes) === -1) return null;
+        }
+        const content = await scanReadFileText(fullPath);
+        if (plainQuery !== null) {
+          const lower = content.toLowerCase();
+          if (plainQueryBytes !== null) {
+            // Kept as UTF-8 in an exact-size buffer: ~25% less memory than
+            // the string for mixed ASCII/CJK text. (Buffer.from(string) would
+            // carve small buffers out of a shared 8 KB pool, and each cached
+            // entry would then pin its whole slab.)
+            const encoded = utf8Encoder.encode(lower);
+            const bytes = Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+            fileCache.set(fullPath, st, 'lowerUtf8', bytes, bytes.length + 64);
           }
+          if (!lower.includes(plainQuery)) return null;
+        }
+        return content;
+      } catch {
+        return null; // Skip unreadable files
+      }
+    }
+
+    function addResults(lines, fullPath, isMatch) {
+      for (let i = 0; i < lines.length && results.length < 100; i++) {
+        if (isMatch(i, lines)) {
+          const start = Math.max(0, i - contextLines);
+          const end = Math.min(lines.length, i + contextLines + 1);
+          results.push({
+            path: relative(targetDir, fullPath).replace(/\\/g, '/'),
+            line: i + 1,
+            text: secretSafe ? maskSecrets(lines[i]) : lines[i],
+            contextStartLine: start + 1,
+            contextLines: secretSafe ? lines.slice(start, end).map(maskSecrets) : lines.slice(start, end),
+          });
         }
       }
     }
 
+    // Regex mode: files go to the worker in batches — one round trip per
+    // batch instead of per file — with the remaining result limit shared
+    // across the batch, which yields the same results as file-by-file calls.
+    let regexBatch = [];
+    let regexBatchChars = 0;
+    async function flushRegexBatch() {
+      if (regexBatch.length === 0) return;
+      const files = regexBatch;
+      regexBatch = [];
+      regexBatchChars = 0;
+      const perFile = await regexSearch.findMatchesInTexts(files.map((f) => f.content), 100 - results.length);
+      for (let f = 0; f < files.length && results.length < 100; f++) {
+        if (perFile[f].length === 0) continue;
+        const matching = new Set(perFile[f]);
+        addResults(files[f].content.split(/\r?\n/), files[f].fullPath, (i) => matching.has(i));
+      }
+    }
+
+    async function matchSearchFile(content, { fullPath }) {
+      if (content !== null) {
+        if (regexSearch) {
+          regexBatch.push({ content, fullPath });
+          regexBatchChars += content.length;
+          if (regexBatch.length >= REGEX_BATCH_FILES || regexBatchChars >= REGEX_BATCH_CHARS) await flushRegexBatch();
+        } else {
+          // CRLF files would otherwise keep a trailing \r on every line,
+          // which breaks `$` anchors and leaks into the result text.
+          addResults(content.split(/\r?\n/), fullPath, (i, lines) => matcher.test(lines[i]));
+        }
+      }
+      // Stop once full, or when the client has gone away.
+      return results.length < 100 && !clientGone;
+    }
+
     try {
-      await searchDir(targetDir);
+      await forEachOrdered(walkServedFiles(targetDir), SCAN_CONCURRENCY, loadSearchFile, matchSearchFile);
+      if (results.length < 100 && !clientGone) await flushRegexBatch();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(results));
     } catch (err) {
@@ -2608,77 +2785,44 @@ const server = createServer(async (req, res) => {
     const targetName = basename(targetPath);
     const backlinks = [];
 
-    // Mirror the viewer: Markdown destinations resolve like URLs against the
-    // source file and are percent-decoded (resolveDocumentResource), and wiki
-    // links default to `.md`. Only wiki links also match by name in any folder.
-    function isLinkToTarget(link, sourcePath, isWiki) {
-      let dest = link.trim();
-      if (isWiki) {
-        dest = dest.split(/[?#]/)[0].trim();
-        if (dest && !(dest.split('/').pop() || '').includes('.')) dest += '.md';
-      } else if (dest.startsWith('<')) {
-        const close = dest.indexOf('>');
-        dest = dest.slice(1, close === -1 ? undefined : close);
-      } else {
-        dest = dest.split(/\s/)[0]; // drop an optional "title"
-      }
-      if (!dest || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(dest)) return false;
-      let resolvedLink;
-      let qualified;
+    // Link destinations (with their line) per file, cached against the
+    // file's identity; matching against this target stays per request.
+    async function loadLinks({ name, fullPath, relPath }) {
+      if (!MARKDOWN_LIKE.has(extname(name).toLowerCase())) return null;
+      if (relPath === targetPath) return null;
       try {
-        const base = sourcePath.split('/').map(encodeURIComponent).join('/');
-        resolvedLink = decodeURIComponent(new URL(dest, `https://docview.invalid/${base}`).pathname.slice(1));
-        // `sub%2Fnotes` names a folder just like `sub/notes` once decoded.
-        qualified = decodeURIComponent(dest).includes('/');
+        // Same guard as /api/search: running the link regex over a
+        // multi-hundred-MB file blocks the event loop and freezes the
+        // server for every client. Backlinks from such files aren't
+        // worth that; skip them.
+        const st = await scanStat(fullPath, { bigint: true });
+        if (st.size > MAX_SEARCH_FILE_BYTES_BIG) return null;
+        const cached = fileCache.get(fullPath, st, 'backlinkLinks');
+        if (cached !== undefined) return cached;
+        const links = extractBacklinkCandidates(await scanReadFileText(fullPath), relPath);
+        let size = 64;
+        for (const l of links) size += 64 + l.resolved.length * 4;
+        fileCache.set(fullPath, st, 'backlinkLinks', links, size);
+        return links;
       } catch {
-        return false;
+        return null;
       }
-      if (resolvedLink === targetPath) return true;
-      return isWiki && !qualified && basename(resolvedLink) === targetName;
     }
 
-    async function scanBacklinks(dir) {
-      if (backlinks.length >= 50) return;
-      const entries = await listDir(dir);
-      for (const entry of entries) {
-        if (backlinks.length >= 50) return;
-        const fullPath = join(dir, entry.name);
-        const entryRel = relative(targetDir, fullPath).replace(/\\/g, '/');
-        if (entry.isSymbolicLink() && !await safePath(entryRel)) continue;
-        if (entry.isDirectory()) {
-          if (shouldSkipDir(entry.name, entryRel)) continue;
-          await scanBacklinks(fullPath);
-        } else {
-          if (shouldSkipFile(entry.name, entryRel)) continue;
-          const ext = extname(entry.name).toLowerCase();
-          if (!MARKDOWN_LIKE.has(ext)) continue;
-          const relPath = relative(targetDir, fullPath).replace(/\\/g, '/');
-          if (relPath === targetPath) continue;
-          try {
-            // Same guard as /api/search: running the link regex over a
-            // multi-hundred-MB file blocks the event loop and freezes the
-            // server for every client. Backlinks from such files aren't
-            // worth that; skip them.
-            const st = await stat(fullPath);
-            if (st.size > MAX_SEARCH_FILE_BYTES) continue;
-            const content = await readFileText(fullPath);
-            const linkRegex = /\[(?:[^\]]*)\]\(([^)]+)\)|\[\[([^\]|]+)(?:\|[^\]]*?)?\]\]/g;
-            let match;
-            while ((match = linkRegex.exec(content)) !== null) {
-              const isWiki = match[1] === undefined;
-              if (isLinkToTarget(isWiki ? match[2] : match[1], relPath, isWiki)) {
-                const line = content.substring(0, match.index).split('\n').length;
-                backlinks.push({ path: relPath, line });
-                break;
-              }
-            }
-          } catch { /* skip */ }
+    function collectBacklink(links, { relPath }) {
+      if (links) {
+        for (const { resolved, name: linkName, byName, line } of links) {
+          if (resolved === targetPath || (byName && linkName === targetName)) {
+            backlinks.push({ path: relPath, line });
+            break;
+          }
         }
       }
+      return backlinks.length < 50;
     }
 
     try {
-      await scanBacklinks(targetDir);
+      await forEachOrdered(walkServedFiles(targetDir), SCAN_CONCURRENCY, loadLinks, collectBacklink);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(backlinks));
     } catch {
@@ -2941,7 +3085,10 @@ function broadcast(event, filePath) {
 
 watcher.on('change', (path) => { if (isWatchTarget(path)) broadcast('change', path.replace(/\\/g, '/')); });
 watcher.on('add', (path) => { if (isWatchTarget(path)) broadcast('add', path.replace(/\\/g, '/')); });
-watcher.on('unlink', (path) => { if (isWatchTarget(path)) broadcast('unlink', path.replace(/\\/g, '/')); });
+watcher.on('unlink', (path) => {
+  fileCache.delete(join(targetDir, path));
+  if (isWatchTarget(path)) broadcast('unlink', path.replace(/\\/g, '/'));
+});
 watcher.on('error', (err) => {
   // Non-fatal: continue running but inform the user
   process.stderr.write(formatFriendlyError(err));

@@ -537,3 +537,33 @@ test('CLI opens the configured server exactly once and stops its child on SIGTER
   await exited;
   await assert.rejects(fetch(base + '/api/info', { signal: AbortSignal.timeout(1000) }));
 });
+
+test('search, backlinks and link check see file edits immediately (cached scans stay fresh)', async (t) => {
+  const { utimes } = await import('node:fs/promises');
+  const dir = join(fixture, 'freshness');
+  await mkdir(dir, { recursive: true });
+  const old = new Date(Date.now() - 3600_000);
+  const notePath = join(dir, 'note.md');
+  // Old timestamps, so the server's derived-data cache stores these files.
+  await writeFile(notePath, 'alpha [[target]] [x](gone.md)\n');
+  await writeFile(join(dir, 'target.md'), '# T\n');
+  await utimes(notePath, old, old);
+  await utimes(join(dir, 'target.md'), old, old);
+  const server = await startServer(t, { directory: dir });
+  const search = async (q) => (await (await server.request(`/api/search?q=${q}`)).json()).map((r) => r.path);
+  const backlinks = async () => (await (await server.request('/api/backlinks?path=target.md')).json()).map((r) => r.path);
+  const broken = async () => (await (await server.request('/api/links/check?path=note.md')).json()).broken.map((b) => b.target);
+  for (let i = 0; i < 2; i++) { // second pass is served from the cache
+    assert.deepEqual(await search('alpha'), ['note.md']);
+    assert.deepEqual(await search('omega'), []);
+    assert.deepEqual(await backlinks(), ['note.md']);
+    assert.deepEqual(await broken(), ['gone.md']);
+  }
+  // Same-size rewrite with the mtime restored: only ctime reveals the change.
+  await writeFile(notePath, 'omega [[tarxxx]] [x](none.md)\n');
+  await utimes(notePath, old, old);
+  assert.deepEqual(await search('alpha'), []);
+  assert.deepEqual(await search('omega'), ['note.md']);
+  assert.deepEqual(await backlinks(), []);
+  assert.deepEqual(await broken(), ['tarxxx.md', 'none.md']);
+});

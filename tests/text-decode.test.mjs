@@ -5,18 +5,39 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import jschardet from 'jschardet';
 import { decodeTextBuffer, detectEncoding, hasUtf8Bom } from '../lib/text-decode.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-/** The pre-fast-path implementation: always consult the detector. */
+// Same label mapping as lib/text-decode.mjs, applied to a raw jschardet call.
+const ENCODING_MAP = {
+  'utf-8': 'utf-8', 'ascii': 'utf-8', 'utf8': 'utf-8', 'shift_jis': 'shift_jis', 'shiftjis': 'shift_jis',
+  'shift-jis': 'shift_jis', 'windows-31j': 'shift_jis', 'cp932': 'shift_jis', 'euc-jp': 'euc-jp', 'eucjp': 'euc-jp',
+  'iso-2022-jp': 'iso-2022-jp', 'euc-kr': 'euc-kr', 'big5': 'big5', 'gb2312': 'gbk', 'gb18030': 'gb18030',
+  'gbk': 'gbk', 'windows-1252': 'windows-1252', 'iso-8859-1': 'windows-1252', 'iso-8859-2': 'iso-8859-2',
+  'ibm866': 'ibm866', 'koi8-r': 'koi8-r',
+};
+
+/** The pre-fast-path implementation: BOM checks, then always the detector. */
+function referenceEncoding(buf) {
+  if (hasUtf8Bom(buf)) return 'utf-8';
+  if (buf[0] === 0xFF && buf[1] === 0xFE) return 'utf-16le';
+  if (buf[0] === 0xFE && buf[1] === 0xFF) return 'utf-16be';
+  const detected = jschardet.detect(buf);
+  if (!detected || !detected.encoding) return 'utf-8';
+  const key = detected.encoding.toLowerCase().replace(/[_\s]/g, (m) => (m === '_' ? '_' : '-'));
+  return ENCODING_MAP[key] || 'utf-8';
+}
+
 function referenceDecode(buf) {
-  const encoding = detectEncoding(buf);
+  const encoding = referenceEncoding(buf);
   if (encoding === 'utf-8') return buf.toString('utf-8', hasUtf8Bom(buf) ? 3 : 0);
   return new TextDecoder(encoding).decode(buf);
 }
 
 function assertSame(buf, label) {
+  assert.equal(detectEncoding(buf), referenceEncoding(buf), label);
   assert.equal(decodeTextBuffer(buf), referenceDecode(buf), label);
 }
 
@@ -75,4 +96,43 @@ test('decodeTextBuffer matches the detector for every text file in the repo docs
   };
   for (const dir of dirs) { try { walk(dir); } catch (err) { if (err.code !== 'ENOENT') throw err; } }
   assert.ok(checked > 0);
+});
+
+test('UTF-8 fast path matches the detector at its boundaries', () => {
+  const jp = Buffer.from('日本語');
+  const pad = (n, ch = 'a') => Buffer.alloc(n, ch);
+  const cases = {
+    // Multi-byte sequence near the detector's 200 000-byte window edge.
+    mbEndsAtWindow: Buffer.concat([pad(200_000 - 3), jp.subarray(0, 3), pad(10)]),
+    mbStraddlesWindow: Buffer.concat([pad(200_000 - 2), jp.subarray(0, 3), pad(10)]),
+    mbAfterWindow: Buffer.concat([pad(200_010), jp]),
+    mbAfterWindowWithLatinMeta: Buffer.concat([Buffer.from('<meta charset="iso-8859-1">'), pad(200_010), jp]),
+    mbWithLatinMeta: Buffer.from('<meta charset="iso-8859-1"><p>日本語</p>'),
+    mbWithSjisMeta: Buffer.from('<meta charset="shift_jis"><p>日本語</p>'),
+    mbWithNul: Buffer.from('a\x00b日本語'),
+    mbWithNulPast4k: Buffer.concat([Buffer.from('日本語'), pad(5000), Buffer.from([0])]),
+    mbWithEsc: Buffer.from('\x1b[31m赤\x1b[0m'),
+    mbWithHzOpen: Buffer.from('~{<:Ky2;S{#,NpJ)l6HK!#~} 日本語'),
+    mbWithTilde: Buffer.from('~ 日本語 ~}'),
+    mbWithPlus: Buffer.from('a+b 日本語 +AGEAYgBj-'),
+    singleAccent: Buffer.from('café'),
+    oneJpChar: Buffer.from('あ'),
+    emoji: Buffer.from('😀 ok'),
+    truncatedTail: Buffer.concat([Buffer.from('日本'), jp.subarray(0, 2)]),
+    bmpMagic: Buffer.from('BM 日本語'),
+    pdfMagicUtf8: Buffer.from('%PDF-1.4 日本語'),
+  };
+  for (const [label, buf] of Object.entries(cases)) assertSame(buf, label);
+});
+
+test('UTF-8 fast path matches the detector for random mixed UTF-8 input', () => {
+  let seed = 987;
+  const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+  const pieces = ['a', ' ', '\n', 'é', 'ß', 'あ', '漢', '한', 'Ж', '😀', '~', '+', '{', '<meta charset="latin1">', '\t'];
+  for (let i = 0; i < 400; i++) {
+    const n = rand() % 300;
+    let s = '';
+    for (let j = 0; j < n; j++) s += pieces[rand() % pieces.length];
+    assertSame(Buffer.from(s), `utf8 random #${i}`);
+  }
 });

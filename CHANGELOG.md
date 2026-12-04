@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/api/tree` stats directory entries concurrently (bounded per directory).
 - The file tree coalesces SSE add/unlink bursts into at most one follow-up `/api/tree` reload instead of one per event.
 - Content-hashed `/assets/*` bundles are served with `Cache-Control: immutable`, so reloads no longer re-download them.
+- Large document trees (10k–30k notes, warm server): opening a note (document + Backlinks + broken-link panel) is ~80× faster (30k: 23.9 s → 0.29 s), Backlinks ~120× (28.6 s → 0.24 s), plain full-text search 75–95×, regex search ~20× (27.6 s → 1.4 s), the file tree ~6× and the folder link report ~3×. The first scan after startup still reads every file once (30k: open 44.6 s → 1.9 s). Scans read files concurrently, skip the encoding detector for UTF-8 files it would classify as UTF-8 anyway, use cheap synchronous fs calls in 1 ms slices (falling back to async on slow filesystems), and cache per-file derived data (lowercased text, links) validated by `stat` on every request, so results stay exactly as fresh. Regex search sends files to its worker in batches (the per-file ReDoS timeout is unchanged). Trade-offs: up to ~256 MB of cache for very large trees (30k: peak RSS 394 → 474 MB), and a small request arriving during a full scan waits ~11 ms instead of ~3 ms (the scan itself finishes in ~0.25 s instead of ~25 s).
+- A superseded full-text search is aborted by the browser, and the server stops scanning for a disconnected client.
+- First render no longer waits for the file tree, the Google Fonts stylesheet (non-render-blocking now), or the 5 MB Mermaid chunk, which was being loaded on every page because shared modules had been bundled into it.
+
+See `docs/perf/2026-12-large-vault.md` and `bench/README.md`.
 
 ## 1.9.0 - 2026-07-30
 

@@ -14,16 +14,20 @@ export default defineConfig({
     },
     rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes('node_modules/mermaid/') || id.includes('node_modules/@mermaid-js/')) {
-            return 'mermaid';
-          }
-          if (id.includes('node_modules/highlight.js/')) {
-            return 'hljs';
-          }
-          if (id.includes('node_modules/katex/')) {
-            return 'katex';
-          }
+        // Each group also pulls in the dependencies of the modules it captures
+        // (rolldown's includeDependenciesRecursively). Modules shared by the
+        // app and mermaid — DOMPurify and Vite's dynamic-import preload helper —
+        // therefore get their own higher-priority groups: left to the mermaid
+        // group, the entry chunk would import the 5 MB mermaid chunk statically
+        // on every page load, defeating the lazy import in markdown.ts.
+        codeSplitting: {
+          groups: [
+            { name: 'preload-helper', test: /vite\/preload-helper/, priority: 40 },
+            { name: 'purify', test: /node_modules[\\/]dompurify[\\/]/, priority: 30 },
+            { name: 'mermaid', test: /node_modules[\\/](?:mermaid|@mermaid-js)[\\/]/, priority: 20 },
+            { name: 'hljs', test: /node_modules[\\/]highlight\.js[\\/]/, priority: 10 },
+            { name: 'katex', test: /node_modules[\\/]katex[\\/]/, priority: 10 },
+          ],
         },
       },
     },
