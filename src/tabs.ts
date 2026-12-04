@@ -1,9 +1,15 @@
 import { fileIcon } from './filetree';
+import { escapeHtml } from './html-escape';
+import { readPref, writePref } from './prefs';
 
 type TabSelectCallback = (path: string) => void;
-type TabCloseCallback = (path: string) => void;
+/**
+ * Called when the active tab is closed, with the tab that became active in
+ * its place, or null when no tab is left. Closing an inactive tab is silent.
+ */
+type ActiveTabClosedCallback = (nextActivePath: string | null) => void;
 
-export type TabKind = 'file' | 'compare';
+type TabKind = 'file' | 'compare';
 
 export interface Tab {
   path: string;
@@ -16,12 +22,12 @@ export class TabBar {
   private tabs: Tab[] = [];
   private activePath: string | null = null;
   private onSelect: TabSelectCallback;
-  private onClose: TabCloseCallback;
+  private onActiveTabClosed: ActiveTabClosedCallback;
 
-  constructor(container: HTMLElement, onSelect: TabSelectCallback, onClose: TabCloseCallback) {
+  constructor(container: HTMLElement, onSelect: TabSelectCallback, onActiveTabClosed: ActiveTabClosedCallback) {
     this.container = container;
     this.onSelect = onSelect;
-    this.onClose = onClose;
+    this.onActiveTabClosed = onActiveTabClosed;
   }
 
   open(path: string) {
@@ -42,12 +48,30 @@ export class TabBar {
     if (this.activePath === path) {
       const next = this.tabs[Math.min(idx, this.tabs.length - 1)];
       this.activePath = next?.path || null;
-      if (this.activePath) {
-        this.onClose(this.activePath);
-      } else {
-        this.onClose('');
-      }
+      this.onActiveTabClosed(this.activePath);
     }
+    this.render();
+  }
+
+  /** Open or re-activate a compare tab titled `title`, without callbacks. */
+  openCompareTab(tabPath: string, title: string) {
+    const existing = this.tabs.find((t) => t.path === tabPath);
+    if (existing) {
+      existing.name = title;
+      existing.kind = 'compare';
+    } else {
+      this.tabs.push({ path: tabPath, name: title, kind: 'compare' });
+    }
+    this.activePath = tabPath;
+    this.render();
+  }
+
+  /** Remove a tab without callbacks; closing the active one leaves none active. */
+  removeTabSilently(tabPath: string) {
+    const idx = this.tabs.findIndex((t) => t.path === tabPath);
+    if (idx < 0) return;
+    this.tabs.splice(idx, 1);
+    if (this.activePath === tabPath) this.activePath = null;
     this.render();
   }
 
@@ -75,7 +99,7 @@ export class TabBar {
     this.container.style.display = '';
     this.container.innerHTML = this.tabs.map((tab) => {
       const isActive = tab.path === this.activePath;
-      const safePath = this.escapeAttr(tab.path);
+      const safePath = escapeHtml(tab.path);
       let labelHtml: string;
       let titleAttr = safePath;
       let extraClass = '';
@@ -83,8 +107,8 @@ export class TabBar {
         // Compare tabs use a custom name and dedicated icon.
         const compareIcon =
           '<svg class="tab-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="8" height="16" rx="1"/><rect x="13" y="4" width="8" height="16" rx="1"/></svg>';
-        labelHtml = `${compareIcon}<span class="tab-filename">${this.escapeHtml(tab.name)}</span>`;
-        titleAttr = this.escapeAttr(tab.name);
+        labelHtml = `${compareIcon}<span class="tab-filename">${escapeHtml(tab.name)}</span>`;
+        titleAttr = escapeHtml(tab.name);
         extraClass = 'tab-compare';
       } else {
         const parts = tab.path.split('/');
@@ -92,8 +116,8 @@ export class TabBar {
         const parentDir = parts.length >= 2 ? parts[parts.length - 2] : null;
         const icon = fileIcon(fileName);
         labelHtml = parentDir
-          ? `${icon}<span class="tab-parent">${this.escapeHtml(parentDir)}/</span><span class="tab-filename">${this.escapeHtml(fileName)}</span>`
-          : `${icon}<span class="tab-filename">${this.escapeHtml(fileName)}</span>`;
+          ? `${icon}<span class="tab-parent">${escapeHtml(parentDir)}/</span><span class="tab-filename">${escapeHtml(fileName)}</span>`
+          : `${icon}<span class="tab-filename">${escapeHtml(fileName)}</span>`;
       }
       return `<div class="tab-item ${extraClass} ${isActive ? 'active' : ''}" data-path="${safePath}" title="${titleAttr}" draggable="true">
         <span class="tab-name">${labelHtml}</span>
@@ -159,14 +183,6 @@ export class TabBar {
       });
     });
   }
-
-  private escapeHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  private escapeAttr(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
 }
 
 // --- Recent files (#15) ---
@@ -177,12 +193,12 @@ export function addRecent(path: string) {
   const list = getRecent().filter((p) => p !== path);
   list.unshift(path);
   if (list.length > MAX_RECENT) list.length = MAX_RECENT;
-  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+  try { writePref(RECENT_KEY, JSON.stringify(list)); } catch { /* ignore */ }
 }
 
 export function getRecent(): string[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+    const value: unknown = JSON.parse(readPref(RECENT_KEY) || '[]');
     return Array.isArray(value) ? value.filter((path): path is string => typeof path === 'string').slice(0, MAX_RECENT) : [];
   } catch { return []; }
 }

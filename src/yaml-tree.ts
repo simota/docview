@@ -1,5 +1,6 @@
 import { parse, parseDocument, visit, isScalar } from 'yaml';
 import { isLikelySecretKey, maskSecrets, REDACTED, type SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 /**
  * Mask block values too; a line-based assignment matcher cannot see them.
@@ -42,7 +43,7 @@ export function renderYamlTree(yamlStr: string, maskValue?: SecretMasker): strin
 }
 
 function renderNode(value: unknown, key: string, isRoot = false, maskValue?: SecretMasker, ancestors = new Set<object>()): string {
-  const keyHtml = !isRoot ? `<span class="jt-key">${esc(key)}</span><span class="jt-colon">: </span>` : '';
+  const keyHtml = !isRoot ? `<span class="jt-key">${escapeHtml(key)}</span><span class="jt-colon">: </span>` : '';
 
   if (maskValue && isLikelySecretKey(key)) {
     return `<div class="jt-line">${keyHtml}<span class="jt-str">${REDACTED}</span></div>`;
@@ -50,8 +51,8 @@ function renderNode(value: unknown, key: string, isRoot = false, maskValue?: Sec
 
   if (value === null || value === undefined) return `<div class="jt-line">${keyHtml}<span class="jt-null">null</span></div>`;
   if (typeof value === 'boolean') return `<div class="jt-line">${keyHtml}<span class="jt-bool">${value}</span></div>`;
-  if (typeof value === 'number') return `<div class="jt-line">${keyHtml}<span class="jt-num">${esc(maskValue ? maskValue(String(value), key) : String(value))}</span></div>`;
-  if (typeof value === 'string') return `<div class="jt-line">${keyHtml}<span class="jt-str">"${esc(maskValue ? maskValue(value, key) : value)}"</span></div>`;
+  if (typeof value === 'number') return `<div class="jt-line">${keyHtml}<span class="jt-num">${escapeHtml(maskValue ? maskValue(String(value), key) : String(value))}</span></div>`;
+  if (typeof value === 'string') return `<div class="jt-line">${keyHtml}<span class="jt-str">"${escapeHtml(maskValue ? maskValue(value, key) : value)}"</span></div>`;
 
   if (typeof value === 'object') {
     if (ancestors.has(value)) return `<div class="jt-line">${keyHtml}<span class="jt-str">[Circular reference]</span></div>`;
@@ -80,9 +81,6 @@ function renderNode(value: unknown, key: string, isRoot = false, maskValue?: Sec
   }
 
   const rendered = maskValue ? maskValue(String(value), key) : String(value);
-  return `<div class="jt-line">${keyHtml}<span class="jt-str">${esc(rendered)}</span></div>`;
+  return `<div class="jt-line">${keyHtml}<span class="jt-str">${escapeHtml(rendered)}</span></div>`;
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}

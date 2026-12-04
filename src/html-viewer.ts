@@ -1,3 +1,5 @@
+import { escapeHtml } from './html-escape';
+
 /**
  * HTML viewer — renders .html / .htm files faithfully inside a sandboxed
  * iframe (Preview), alongside a syntax-highlighted Source view.
@@ -6,11 +8,6 @@
  * giving the document an opaque origin so it cannot reach the parent page,
  * cookies, or storage.
  */
-
-/** Escape a string for safe embedding inside a double-quoted HTML attribute. */
-function escapeSrcdoc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-}
 
 const RESOURCE_URL_ATTRS = [
   ['link', 'href'],
@@ -204,7 +201,7 @@ function snapshotPreviewHtml(frame: HTMLIFrameElement): Promise<string> {
  */
 export function renderHtmlView(displayContent: string, ext: string, sourceHighlighted: string, currentPath: string): string {
   const previewHtml = buildPreviewHtml(displayContent, currentPath);
-  const srcdoc = escapeSrcdoc(previewHtml);
+  const srcdoc = escapeHtml(previewHtml);
   return `
     <div class="json-view-toggle">
       <button class="json-toggle-btn active" data-view="tree">Preview</button>
@@ -215,7 +212,7 @@ export function renderHtmlView(displayContent: string, ext: string, sourceHighli
       </button>
       <button class="html-scripts-toggle html-scripts-toggle--on" type="button" aria-pressed="true" title="このHTML内のスクリプトを切り替え">スクリプト: 有効</button>
     </div>
-    <div class="json-view-tree" data-current-path="${escapeSrcdoc(currentPath)}">
+    <div class="json-view-tree" data-current-path="${escapeHtml(currentPath)}">
       <iframe class="html-preview-frame" sandbox="allow-scripts" srcdoc="${srcdoc}" title="HTML preview" referrerpolicy="no-referrer"></iframe>
     </div>
     <div class="json-view-source" style="display:none"><div class="data-view"><span class="data-lang">${ext}</span><pre class="hljs"><code>${sourceHighlighted}</code></pre></div></div>`;

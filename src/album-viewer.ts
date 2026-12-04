@@ -6,7 +6,12 @@
  * Also implements F3 Lightbox with keyboard navigation and zoom/pan.
  */
 
-import DOMPurify from 'dompurify';
+import { getExt, mediaKind } from './file-types';
+import { escapeHtml } from './html-escape';
+import { sanitizeSvg } from './svg-sanitize';
+import { formatBytes } from './format-bytes';
+import { readPref, writePref } from './prefs';
+import { writeClipboard } from './clipboard';
 
 export interface AlbumImage {
   path: string;
@@ -26,31 +31,21 @@ export interface AlbumResponse {
 }
 
 export interface GalleryResponse {
-  root: string;
+  /** Requested directory relative to the served root ('.' for the root). */
   dir: string;
   total: number;
   truncated: boolean;
   items: AlbumImage[];
 }
 
-const VIDEO_EXTS_SET = new Set(['.mp4', '.m4v', '.webm', '.ogv', '.mov']);
-
-function isVideoPath(path: string): boolean {
-  const ext = '.' + (path.split('.').pop()?.toLowerCase() ?? '');
-  return VIDEO_EXTS_SET.has(ext);
-}
-
 function itemKind(item: AlbumImage): 'image' | 'video' {
-  return item.kind ?? (isVideoPath(item.path) ? 'video' : 'image');
+  return item.kind ?? (mediaKind(item.path) === 'video' ? 'video' : 'image');
 }
-
-// Callback signature for opening a single image in the main viewer
-export type OpenImageCallback = (path: string) => void;
 
 // Callback signature for triggering compare view with multiple paths
 export type CompareCallback = (paths: string[]) => void;
 
-let _currentAlbumPath: string | null = null;
+let _renderedAlbumPath: string | null = null;
 let _currentImages: AlbumImage[] = [];
 let _selectedIndex = -1;
 let _albumTarget: HTMLElement | null = null;
@@ -75,7 +70,7 @@ const VALID_COLS = [3, 4, 5] as const;
 type ContactSheetCols = (typeof VALID_COLS)[number];
 
 function getContactSheetCols(): ContactSheetCols {
-  const stored = localStorage.getItem(CONTACT_SHEET_COLS_KEY);
+  const stored = readPref(CONTACT_SHEET_COLS_KEY);
   const n = stored != null ? parseInt(stored, 10) : NaN;
   return (VALID_COLS as readonly number[]).includes(n)
     ? (n as ContactSheetCols)
@@ -83,7 +78,7 @@ function getContactSheetCols(): ContactSheetCols {
 }
 
 function setContactSheetCols(cols: ContactSheetCols): void {
-  localStorage.setItem(CONTACT_SHEET_COLS_KEY, String(cols));
+  writePref(CONTACT_SHEET_COLS_KEY, String(cols));
 }
 
 // ---- Sort state ----
@@ -97,21 +92,21 @@ const VALID_SORT_KEYS: readonly SortKey[] = ['name', 'size', 'mtime'];
 const VALID_SORT_DIRS: readonly SortDir[] = ['asc', 'desc'];
 
 function getSortKey(): SortKey {
-  const v = localStorage.getItem(SORT_KEY_LS);
+  const v = readPref(SORT_KEY_LS);
   return (VALID_SORT_KEYS as readonly string[]).includes(v ?? '') ? (v as SortKey) : SORT_KEY_DEFAULT;
 }
 
 function setSortKey(k: SortKey): void {
-  localStorage.setItem(SORT_KEY_LS, k);
+  writePref(SORT_KEY_LS, k);
 }
 
 function getSortDir(): SortDir {
-  const v = localStorage.getItem(SORT_DIR_LS);
+  const v = readPref(SORT_DIR_LS);
   return (VALID_SORT_DIRS as readonly string[]).includes(v ?? '') ? (v as SortDir) : SORT_DIR_DEFAULT;
 }
 
 function setSortDir(d: SortDir): void {
-  localStorage.setItem(SORT_DIR_LS, d);
+  writePref(SORT_DIR_LS, d);
 }
 
 function sortImages(images: AlbumImage[], key: SortKey, dir: SortDir): AlbumImage[] {
@@ -140,13 +135,13 @@ function clampTileSize(n: number): number {
 }
 
 function getTileSize(): number {
-  const stored = localStorage.getItem(TILE_SIZE_KEY);
+  const stored = readPref(TILE_SIZE_KEY);
   const n = stored != null ? parseInt(stored, 10) : NaN;
   return Number.isFinite(n) ? clampTileSize(n) : TILE_SIZE_DEFAULT;
 }
 
 function setTileSize(px: number): void {
-  localStorage.setItem(TILE_SIZE_KEY, String(clampTileSize(px)));
+  writePref(TILE_SIZE_KEY, String(clampTileSize(px)));
 }
 
 function applyTileSize(grid: HTMLElement, px: number): void {
@@ -174,15 +169,7 @@ let _lbMouseUpHandler: (() => void) | null = null;
 
 // ---- Utility ----
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
@@ -201,29 +188,7 @@ function isSvg(path: string): boolean {
 // ---- Clipboard helpers ----
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fall through to legacy path
-  }
-  // Fallback: execCommand for non-secure contexts
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'absolute';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+  return writeClipboard(text).then(() => true, () => false);
 }
 
 function flashCopyFeedback(btn: HTMLButtonElement, ok: boolean): void {
@@ -386,8 +351,8 @@ function buildLightboxHtml(image: AlbumImage, index: number, total: number): str
     <div class="lightbox__backdrop" aria-hidden="true"></div>
     <div class="lightbox__container" role="dialog" aria-modal="true" aria-label="画像ビューア">
       <div class="lightbox__toolbar">
-        <span class="lightbox__filename" title="${esc(image.name)}">${esc(image.name)}</span>
-        <span class="lightbox__counter">${esc(counter)}</span>
+        <span class="lightbox__filename" title="${escapeHtml(image.name)}">${escapeHtml(image.name)}</span>
+        <span class="lightbox__counter">${escapeHtml(counter)}</span>
         <button type="button" class="lightbox__close" aria-label="閉じる" title="閉じる (Esc)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
@@ -418,24 +383,24 @@ const VIDEO_VOLUME_KEY = 'docview.video.volume';
 const VIDEO_MUTED_KEY = 'docview.video.muted';
 
 function getStoredVolume(): number {
-  const raw = localStorage.getItem(VIDEO_VOLUME_KEY);
+  const raw = readPref(VIDEO_VOLUME_KEY);
   const v = raw == null ? NaN : parseFloat(raw);
   return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1.0;
 }
 
 function setStoredVolume(v: number): void {
-  localStorage.setItem(VIDEO_VOLUME_KEY, String(Math.max(0, Math.min(1, v))));
+  writePref(VIDEO_VOLUME_KEY, String(Math.max(0, Math.min(1, v))));
 }
 
 function getStoredMuted(): boolean {
   // Default true so autoplay policy doesn't reject the first play().
-  const raw = localStorage.getItem(VIDEO_MUTED_KEY);
+  const raw = readPref(VIDEO_MUTED_KEY);
   if (raw == null) return true;
   return raw === '1';
 }
 
 function setStoredMuted(m: boolean): void {
-  localStorage.setItem(VIDEO_MUTED_KEY, m ? '1' : '0');
+  writePref(VIDEO_MUTED_KEY, m ? '1' : '0');
 }
 
 async function loadLightboxVideo(item: AlbumImage, wrap: HTMLElement): Promise<void> {
@@ -457,8 +422,7 @@ async function loadLightboxVideo(item: AlbumImage, wrap: HTMLElement): Promise<v
   v.addEventListener('error', () => {
     if (!v.isConnected) return;
     if (!wrap.querySelector('.lightbox__video-error')) {
-      const ext = '.' + (item.path.split('.').pop()?.toLowerCase() ?? '');
-      const note = ext === '.mov'
+      const note = getExt(item.path) === '.mov'
         ? 'この .mov はこのブラウザで再生できないコーデックの可能性があります (QuickTime コンテナ依存)。'
         : 'この動画はこのブラウザで再生できません。';
       const div = document.createElement('div');
@@ -526,10 +490,7 @@ async function loadLightboxImageInternal(image: AlbumImage, wrap: HTMLElement, s
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const svgText = await res.text();
       if (signal.aborted || !wrap.isConnected) return;
-      const cleanSvg = DOMPurify.sanitize(svgText, {
-        USE_PROFILES: { html: true, svg: true, svgFilters: true },
-        ADD_TAGS: ['use', 'foreignObject'],
-      });
+      const cleanSvg = sanitizeSvg(svgText);
       wrap.innerHTML = `<div class="lightbox__img lightbox__img--svg">${cleanSvg}</div>`;
       const svgEl = wrap.querySelector('svg');
       if (svgEl) {
@@ -1195,32 +1156,32 @@ function renderGrid(images: AlbumImage[]): string {
     const mediaHtml = kind === 'video'
       ? `<video
           class="album-tile__video"
-          data-lazy-src="${esc(src)}"
+          data-lazy-src="${escapeHtml(src)}"
           preload="none"
           muted
           playsinline
           tabindex="-1"
-          aria-label="video: ${esc(img.name)}"
+          aria-label="video: ${escapeHtml(img.name)}"
         ></video>
         <span class="album-tile__type-overlay" aria-hidden="true">${PLAY_OVERLAY_SVG}</span>
         <span class="album-tile__duration-badge" aria-hidden="true"></span>`
       : `<img
           class="album-tile__img"
-          data-lazy-src="${esc(src)}"
+          data-lazy-src="${escapeHtml(src)}"
           src=""
           loading="lazy"
           decoding="async"
-          alt="${esc(img.name)}"
+          alt="${escapeHtml(img.name)}"
         />`;
 
     return `<div
       class="album-tile${isMultiSel ? ' album-tile--multi-selected' : ''}"
       data-index="${i}"
-      data-path="${esc(img.path)}"
+      data-path="${escapeHtml(img.path)}"
       data-kind="${kind}"
       role="gridcell"
       tabindex="-1"
-      title="${esc(img.name)} (${formatSize(img.size)})"
+      title="${escapeHtml(img.name)} (${formatBytes(img.size)})"
     >
       <div class="album-tile__img-wrap">
         ${mediaHtml}
@@ -1232,10 +1193,10 @@ function renderGrid(images: AlbumImage[]): string {
       </div>
       <div class="album-tile__meta">
         <div class="album-tile__meta-text">
-          <span class="album-tile__name" title="${esc(img.name)}">${esc(img.name)}</span>
+          <span class="album-tile__name" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</span>
           <span class="album-tile__sub">
-            <span class="album-tile__size">${formatSize(img.size)}</span>
-            <span class="album-tile__mtime" title="${esc(img.mtime)}">${esc(formatMtime(img.mtime))}</span>
+            <span class="album-tile__size">${formatBytes(img.size)}</span>
+            <span class="album-tile__mtime" title="${escapeHtml(img.mtime)}">${escapeHtml(formatMtime(img.mtime))}</span>
           </span>
         </div>
         <button
@@ -1284,15 +1245,12 @@ async function fetchAlbum(path: string, recursive: boolean, signal: AbortSignal)
  *
  * @param path - Serve-root-relative directory path.
  * @param target - Container element to render into.
- * @param openImage - Callback invoked when user opens a single image (Enter key / click).
- *                   Kept for API compatibility but no longer used (Lightbox takes over).
  * @param recursive - Initial recursive state (default false).
  * @param onCompare - Callback invoked when the user clicks Compare button (2-4 paths).
  */
 export async function renderAlbum(
   path: string,
   target: HTMLElement,
-  openImage: OpenImageCallback | null = null,
   recursive = false,
   onCompare: CompareCallback | null = null,
 ): Promise<void> {
@@ -1302,7 +1260,7 @@ export async function renderAlbum(
   const ctrl = new AbortController();
   _albumAbortController = ctrl;
   _albumTarget = target;
-  _currentAlbumPath = path;
+  _renderedAlbumPath = path;
   _selectedIndex = -1;
   _currentImages = [];
 
@@ -1311,7 +1269,7 @@ export async function renderAlbum(
 
   target.innerHTML = `<div class="album-view">
     <div class="album-toolbar" tabindex="-1">
-      <span class="album-toolbar__title">${esc(path)}</span>
+      <span class="album-toolbar__title">${escapeHtml(path)}</span>
       <label class="album-toolbar__recursive">
         <input type="checkbox" id="album-recursive-toggle" ${recursive ? 'checked' : ''}/>
         サブフォルダを含む
@@ -1327,7 +1285,7 @@ export async function renderAlbum(
   toggle?.addEventListener('change', () => {
     const newRecursive = toggle.checked;
     // Re-render with new recursive flag
-    void renderAlbum(path, target, openImage, newRecursive, onCompare);
+    void renderAlbum(path, target, newRecursive, onCompare);
   });
 
   let data: AlbumResponse;
@@ -1335,7 +1293,7 @@ export async function renderAlbum(
     data = await fetchAlbum(path, recursive, ctrl.signal);
   } catch (err: unknown) {
     if (ctrl.signal.aborted || renderId !== _albumRenderId || !target.contains(albumView)) return;
-    target.innerHTML = `<div class="album-view"><div class="error-banner"><p>アルバムの読み込みに失敗しました: ${esc(String(err instanceof Error ? err.message : err))}</p></div></div>`;
+    target.innerHTML = `<div class="album-view"><div class="error-banner"><p>アルバムの読み込みに失敗しました: ${escapeHtml(String(err instanceof Error ? err.message : err))}</p></div></div>`;
     return;
   }
   if (ctrl.signal.aborted || renderId !== _albumRenderId || !target.contains(albumView)) return;
@@ -1351,7 +1309,7 @@ export async function renderAlbum(
 
   albumView.innerHTML = `
     <div class="album-toolbar" tabindex="-1">
-      <span class="album-toolbar__title">${esc(path)}</span>
+      <span class="album-toolbar__title">${escapeHtml(path)}</span>
       <span class="album-toolbar__count">${data.total} 枚</span>
       <label class="album-toolbar__recursive">
         <input type="checkbox" id="album-recursive-toggle" ${recursive ? 'checked' : ''}/>
@@ -1365,7 +1323,7 @@ export async function renderAlbum(
   // Re-wire toggle after re-render
   const toggle2 = albumView.querySelector<HTMLInputElement>('#album-recursive-toggle');
   toggle2?.addEventListener('change', () => {
-    void renderAlbum(path, target, openImage, toggle2.checked, onCompare);
+    void renderAlbum(path, target, toggle2.checked, onCompare);
   });
 
   // Apply persisted tile size to the freshly rendered grid
@@ -1376,7 +1334,7 @@ export async function renderAlbum(
   const toolbar2 = albumView.querySelector<HTMLElement>('.album-toolbar');
   if (toolbar2) {
     upsertSortControls(toolbar2, () => {
-      void renderAlbum(path, target, openImage, recursive, onCompare);
+      void renderAlbum(path, target, recursive, onCompare);
     });
     if (grid) upsertTileSizeSlider(toolbar2, grid);
     upsertPrintControls(toolbar2, _currentImages, path);
@@ -1455,10 +1413,10 @@ function buildContactSheetPreview(images: AlbumImage[], dirPath: string, cols: C
     const src = `/api/file?path=${encodeURIComponent(img.path)}`;
     return `<div class="contact-sheet-tile">
       <div class="contact-sheet-img-wrap">
-        <img src="${esc(src)}" alt="${esc(img.name)}" class="contact-sheet-img" />
+        <img src="${escapeHtml(src)}" alt="${escapeHtml(img.name)}" class="contact-sheet-img" />
       </div>
       <div class="contact-sheet-number">${i + 1}</div>
-      <div class="contact-sheet-caption" title="${esc(img.name)}">${esc(img.name)}</div>
+      <div class="contact-sheet-caption" title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</div>
     </div>`;
   }).join('');
 
@@ -1466,9 +1424,9 @@ function buildContactSheetPreview(images: AlbumImage[], dirPath: string, cols: C
   preview.className = 'contact-sheet-preview';
   preview.innerHTML = `
     <div class="contact-sheet-header">
-      <span class="contact-sheet-header__path">${esc(dirPath)}</span>
+      <span class="contact-sheet-header__path">${escapeHtml(dirPath)}</span>
       <span class="contact-sheet-header__count">${images.length} 枚</span>
-      <span class="contact-sheet-header__date">${esc(now)}</span>
+      <span class="contact-sheet-header__date">${escapeHtml(now)}</span>
     </div>
     <div class="contact-sheet-grid" style="--cols: ${cols}">${tiles}</div>
   `;
@@ -1769,7 +1727,7 @@ function upsertPrintControls(toolbar: HTMLElement, images: AlbumImage[], dirPath
 
   printBtn.addEventListener('click', () => {
     const targets = getPrintTargets();
-    triggerContactSheetPrint(targets, _currentAlbumPath ?? dirPath);
+    triggerContactSheetPrint(targets, _renderedAlbumPath ?? dirPath);
   });
 
   toolbar.appendChild(colSelect);
@@ -1815,7 +1773,7 @@ export function disposeAlbum(): void {
   _multiSelected.clear();
   _lastClickedIndex = -1;
   _compareCallback = null;
-  _currentAlbumPath = null;
+  _renderedAlbumPath = null;
   _currentImages = [];
   _selectedIndex = -1;
   _albumTarget = null;
@@ -1828,14 +1786,13 @@ export function disposeAlbum(): void {
 export async function refreshAlbum(
   path: string,
   target: HTMLElement,
-  openImage: OpenImageCallback | null,
   recursive: boolean,
   onCompare: CompareCallback | null = null,
 ): Promise<void> {
   const wasSelected = _selectedIndex;
   // Preserve multi-selected paths across refresh (paths that still exist will be re-applied)
   const prevMultiSelected = new Set(_multiSelected);
-  const render = renderAlbum(path, target, openImage, recursive, onCompare);
+  const render = renderAlbum(path, target, recursive, onCompare);
   const renderId = _albumRenderId;
   await render;
   if (renderId !== _albumRenderId) return;
@@ -1852,9 +1809,4 @@ export async function refreshAlbum(
   if (wasSelected >= 0 && wasSelected < _currentImages.length) {
     setSelected(wasSelected);
   }
-}
-
-/** Return current album path (used by SSE handler in main.ts). */
-export function currentAlbumPath(): string | null {
-  return _currentAlbumPath;
 }

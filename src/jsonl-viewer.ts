@@ -1,10 +1,11 @@
 import type { SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 export function renderJsonlTable(content: string, path: string, maskValue?: SecretMasker): string {
   const lines = content.split('\n');
 
   if (!content.trim()) {
-    return `<p class="error-banner">No data found in ${esc(path)}</p>`;
+    return `<p class="error-banner">No data found in ${escapeHtml(path)}</p>`;
   }
 
   const rows: Record<string, unknown>[] = [];
@@ -27,7 +28,7 @@ export function renderJsonlTable(content: string, path: string, maskValue?: Secr
   });
 
   if (!rows.length) {
-    return `<p class="error-banner">No valid JSON objects found in ${esc(path)}</p>`;
+    return `<p class="error-banner">No valid JSON objects found in ${escapeHtml(path)}</p>`;
   }
 
   // Collect all keys preserving insertion order
@@ -51,7 +52,7 @@ export function renderJsonlTable(content: string, path: string, maskValue?: Secr
     fields
       .map(
         (f) =>
-          `<th data-col="${esc(f)}" role="columnheader" aria-sort="none">${esc(f)}<span class="sort-indicator" aria-hidden="true"></span></th>`,
+          `<th data-col="${escapeHtml(f)}" role="columnheader" aria-sort="none">${escapeHtml(f)}<span class="sort-indicator" aria-hidden="true"></span></th>`,
       )
       .join('');
 
@@ -64,8 +65,8 @@ export function renderJsonlTable(content: string, path: string, maskValue?: Secr
             val === undefined || val === null
               ? ''
               : typeof val === 'object'
-                ? esc(maskValue ? maskValue(JSON.stringify(val), f) : JSON.stringify(val))
-                : esc(maskValue ? maskValue(String(val), f) : String(val));
+                ? escapeHtml(maskValue ? maskValue(JSON.stringify(val), f) : JSON.stringify(val))
+                : escapeHtml(maskValue ? maskValue(String(val), f) : String(val));
           return `<td>${cell}</td>`;
         })
         .join('');
@@ -94,9 +95,6 @@ export function renderJsonlTable(content: string, path: string, maskValue?: Secr
   </div>`;
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 /** Insertion-order preserving set using Map. */
 class LinkedSet<T> {

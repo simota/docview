@@ -1,4 +1,5 @@
 import { isLikelySecretKey, REDACTED, type SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 export function renderJsonTree(json: string, maskValue?: SecretMasker): string {
   try {
@@ -46,6 +47,3 @@ function renderNode(value: unknown, key: string, isRoot = false, maskValue?: Sec
   return `<div class="jt-line">${keyHtml}<span class="jt-str">${escapeHtml(rendered)}</span></div>`;
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}

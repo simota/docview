@@ -1,4 +1,5 @@
 import { fetchLinkCheck } from './link-report';
+import { escapeHtml } from './html-escape';
 
 type FileSelectCallback = (path: string) => void;
 type LocationCallback = (path: string, line: number) => void;
@@ -47,8 +48,8 @@ export class TableOfContents {
       const id = h.id || h.querySelector('.header-anchor')?.parentElement?.id || '';
       const text = h.textContent?.replace(/^#\s*/, '').trim() || '';
       if (!text) return;
-      const safeId = id.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const safeText = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const safeId = escapeHtml(id);
+      const safeText = escapeHtml(text);
       html += `<a class="toc-link toc-level-${level}" href="#${safeId}" data-target="${safeId}">${safeText}</a>`;
     });
 
@@ -84,11 +85,9 @@ export class TableOfContents {
         section.innerHTML = '';
         return;
       }
-      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const escAttr = (s: string) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
       section.innerHTML = `<div class="backlinks-title">Backlinks</div><nav class="backlinks-nav">${
         backlinks.map((b) =>
-          `<a class="backlink-item" href="#" data-path="${escAttr(b.path)}" title="Line ${b.line}">${esc(b.path)}</a>`
+          `<a class="backlink-item" href="#" data-path="${escapeHtml(b.path)}" title="Line ${b.line}">${escapeHtml(b.path)}</a>`
         ).join('')
       }</nav>`;
       section.querySelectorAll<HTMLAnchorElement>('.backlink-item').forEach((a) => {
@@ -113,10 +112,9 @@ export class TableOfContents {
         section.innerHTML = '';
         return;
       }
-      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       section.innerHTML = `<div class="backlinks-title brokenlinks-title">Broken links (${result.broken.length})</div><nav class="backlinks-nav">${
         result.broken.map((b) =>
-          `<a class="backlink-item brokenlink-item" href="#" data-line="${b.line}" title="${esc(b.target ?? b.link)} が見つかりません">L${b.line} ${esc(b.link)}</a>`
+          `<a class="backlink-item brokenlink-item" href="#" data-line="${b.line}" title="${escapeHtml(b.target ?? b.link)} が見つかりません">L${b.line} ${escapeHtml(b.link)}</a>`
         ).join('')
       }<a class="backlink-item brokenlink-report" href="#">すべての文書をチェック…</a></nav>`;
       section.querySelectorAll<HTMLAnchorElement>('.brokenlink-item').forEach((a) => {

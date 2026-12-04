@@ -268,7 +268,7 @@ function flashBtn(btn: HTMLButtonElement) {
 
 async function copySource(source: string): Promise<void> {
   try {
-    await navigator.clipboard.writeText(source);
+    await writeClipboard(source);
   } catch {
     // ignore
   }
@@ -342,6 +342,9 @@ function uniqueSuffix(): string {
 }
 
 import type { Theme } from './theme';
+import { wikiLinkHref } from '../lib/wiki-link.mjs';
+import { sanitizeSvg } from './svg-sanitize';
+import { writeClipboard } from './clipboard';
 
 type MermaidVars = Record<string, string>;
 
@@ -1928,12 +1931,7 @@ function wikiLinkPlugin(mdi: MarkdownItInstance) {
     const target = pipeIdx >= 0 ? content.slice(0, pipeIdx).trim() : content.trim();
     const display = pipeIdx >= 0 ? content.slice(pipeIdx + 1).trim() : target;
 
-    const suffixStart = target.search(/[?#]/);
-    const path = suffixStart < 0 ? target : target.slice(0, suffixStart);
-    const suffix = suffixStart < 0 ? '' : target.slice(suffixStart);
-    const isUrl = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(target);
-    const filename = path.split('/').pop() || '';
-    const href = path && !isUrl && !filename.includes('.') ? `${path}.md${suffix}` : target;
+    const href = wikiLinkHref(target);
     // Reject dangerous URL schemes (javascript:, vbscript:, data:) — render as plain text
     if (/^(javascript|vbscript|data):/i.test(href.replace(/[\u0000-\u0020]/g, ''))) {
       const tokenT = state.push('text', '', 0);
@@ -1971,7 +1969,7 @@ md.renderer.rules.link_open = function (tokens, idx, options, env, self) {
   return defaultRender(tokens, idx, options, env, self);
 };
 
-// --- Exports ---
+// --- Qiita note blocks ---
 
 const QIITA_NOTE_TYPES: Record<string, string> = {
   info: 'info',
@@ -2094,7 +2092,7 @@ export async function renderExternalDiagrams(container: HTMLElement): Promise<vo
       });
       if (res.ok) {
         const svg = await res.text();
-        const cleanSvg = DOMPurify.sanitize(svg, { USE_PROFILES: { html: true, svg: true, svgFilters: true }, ADD_TAGS: ['use', 'foreignObject'] });
+        const cleanSvg = sanitizeSvg(svg);
         target.innerHTML = cleanSvg;
         pre.style.display = 'none';
         block.classList.add('diagram-rendered-ok');

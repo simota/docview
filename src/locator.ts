@@ -68,6 +68,22 @@ function tryParseUrl(raw: string): URL | null {
   try { return new URL(raw); } catch { return null; }
 }
 
+/**
+ * Parse a `line=` hash value: `N` or `N-M` (1-based, inclusive; a reversed
+ * range is swapped). Anything else — zero, unsafe integers, junk — yields
+ * { line: null, lineEnd: null }. `lineEnd` is null for a single line.
+ */
+export function parseLineSpec(lineStr: string | null): { line: number | null; lineEnd: number | null } {
+  const m = lineStr?.match(/^(\d+)(?:-(\d+))?$/);
+  if (!m) return { line: null, lineEnd: null };
+  let line = parseInt(m[1], 10);
+  let lineEnd = m[2] ? parseInt(m[2], 10) : null;
+  if (lineEnd !== null && lineEnd < line) [line, lineEnd] = [lineEnd, line];
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 1;
+  if (!valid(line) || (lineEnd !== null && !valid(lineEnd))) return { line: null, lineEnd: null };
+  return { line, lineEnd };
+}
+
 function parseHashFragment(hash: string): LocatorResult {
   const body = hash.startsWith('#') ? hash.slice(1) : hash;
   if (!body) return { kind: 'invalid', reason: 'Empty hash fragment' };
@@ -75,23 +91,7 @@ function parseHashFragment(hash: string): LocatorResult {
   const path = params.get('file');
   if (!path) return { kind: 'invalid', reason: "Missing 'file=' parameter in hash" };
 
-  const lineStr = params.get('line');
-  let line: number | null = null;
-  let lineEnd: number | null = null;
-  if (lineStr) {
-    const m = lineStr.match(/^(\d+)(?:-(\d+))?$/);
-    if (m) {
-      line = parseInt(m[1], 10);
-      if (m[2]) {
-        lineEnd = parseInt(m[2], 10);
-        if (lineEnd < line) [line, lineEnd] = [lineEnd, line];
-      }
-    }
-  }
-  if (line !== null && (!Number.isSafeInteger(line) || line < 1 || (lineEnd !== null && (!Number.isSafeInteger(lineEnd) || lineEnd < 1)))) {
-    line = null;
-    lineEnd = null;
-  }
+  const { line, lineEnd } = parseLineSpec(params.get('line'));
   return { kind: 'local', path: normalizePath(path), line, lineEnd };
 }
 

@@ -1,4 +1,6 @@
 import { resolveLocator } from './locator';
+import { escapeHtml } from './html-escape';
+import { readPref, writePref } from './prefs';
 
 const HISTORY_KEY = 'docview.urlBar.recent';
 const HISTORY_MAX = 20;
@@ -351,7 +353,7 @@ export class UrlBar {
 
   private getHistory(): string[] {
     try {
-      const raw = localStorage.getItem(HISTORY_KEY);
+      const raw = readPref(HISTORY_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
@@ -362,7 +364,7 @@ export class UrlBar {
     try {
       const existing = this.getHistory().filter((x) => x !== entry);
       existing.unshift(entry);
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(existing.slice(0, HISTORY_MAX)));
+      writePref(HISTORY_KEY, JSON.stringify(existing.slice(0, HISTORY_MAX)));
     } catch { /* ignore */ }
   }
 
@@ -509,6 +511,3 @@ function flattenTree(nodes: { name: string; path: string; type: string; children
   return result;
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}

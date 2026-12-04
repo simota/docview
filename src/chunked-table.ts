@@ -4,8 +4,9 @@
  */
 
 import Papa from 'papaparse';
-import { detectLogFormat, type LogEntry, type LogFormat } from './log-viewer';
+import { detectLogFormat, parseAccessLogLine, statusClass, type LogEntry, type LogFormat } from './log-viewer';
 import { isSecretSafeModeEnabled, maskSecretValue, type SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 type FileKind = 'csv' | 'jsonl' | 'log';
 
@@ -40,25 +41,13 @@ function isImeKey(e: KeyboardEvent): boolean {
 
 // --- Shared HTML helpers ---
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 /** Match the source text before escaping so matches cannot split HTML entities. */
 function escWithHighlight(s: string, query: string): string {
-  if (!query) return esc(s);
+  if (!query) return escapeHtml(s);
   const re = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
   return s.split(re).map((part, i) => i % 2
-    ? `<mark class="chunk-highlight">${esc(part)}</mark>` : esc(part)).join('');
-}
-
-function statusClass(status: string): string {
-  const code = parseInt(status, 10);
-  if (code >= 200 && code < 300) return 'log-status-2xx';
-  if (code >= 300 && code < 400) return 'log-status-3xx';
-  if (code >= 400 && code < 500) return 'log-status-4xx';
-  if (code >= 500) return 'log-status-5xx';
-  return '';
+    ? `<mark class="chunk-highlight">${escapeHtml(part)}</mark>` : escapeHtml(part)).join('');
 }
 
 // --- CSV/TSV chunk parsing ---
@@ -115,37 +104,6 @@ function parseJsonlChunk(text: string): JsonlChunkResult {
   return { fields: Array.from(fieldSet.keys()), rows, parseErrors, lineIndexes };
 }
 
-// --- Log chunk parsing ---
-
-const COMBINED_RE =
-  /^(\S+)\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+"([^"]*?)"\s+(\d{3}|-)\s+(\S+)\s+"([^"]*?)"\s+"([^"]*?)"\s*$/;
-const COMMON_RE =
-  /^(\S+)\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+"([^"]*?)"\s+(\d{3}|-)\s+(\S+)\s*$/;
-
-function parseLogLine(line: string, format: LogFormat): LogEntry | null {
-  if (format === 'combined') {
-    const m = COMBINED_RE.exec(line);
-    if (!m) return null;
-    const parts = m[5].split(' ');
-    return {
-      ip: m[1], user: m[3], timestamp: m[4],
-      method: parts[0] ?? '', path: parts[1] ?? m[5], protocol: parts[2] ?? '',
-      status: m[6], size: m[7], referer: m[8], userAgent: m[9], raw: line,
-    };
-  }
-  if (format === 'common') {
-    const m = COMMON_RE.exec(line);
-    if (!m) return null;
-    const parts = m[5].split(' ');
-    return {
-      ip: m[1], user: m[3], timestamp: m[4],
-      method: parts[0] ?? '', path: parts[1] ?? m[5], protocol: parts[2] ?? '',
-      status: m[6], size: m[7], referer: '-', userAgent: '-', raw: line,
-    };
-  }
-  return null;
-}
-
 // --- Render helpers with optional highlighting ---
 
 function renderCsvRows(fields: string[], rows: Record<string, unknown>[], rowNums: number[], query = '', maskValue?: SecretMasker): string {
@@ -182,15 +140,15 @@ function renderLogRows(entries: LogEntry[], isCombined: boolean, query = '', mas
       `<td>${h(e.ip)}</td>`,
       `<td>${h(e.user)}</td>`,
       `<td class="log-ts">${h(e.timestamp)}</td>`,
-      `<td><span class="log-method log-method-${esc(e.method.toLowerCase())}">${h(e.method)}</span></td>`,
-      `<td class="log-path" title="${esc(mask(e.path))}">${h(e.path)}</td>`,
+      `<td><span class="log-method log-method-${escapeHtml(e.method.toLowerCase())}">${h(e.method)}</span></td>`,
+      `<td class="log-path" title="${escapeHtml(mask(e.path))}">${h(e.path)}</td>`,
       `<td><span class="log-status ${sc}">${h(e.status)}</span></td>`,
       `<td class="log-num">${h(e.size)}</td>`,
     ];
     if (isCombined) {
       tds.push(
-        `<td class="log-referer" title="${esc(mask(e.referer))}">${h(e.referer)}</td>`,
-        `<td class="log-ua" title="${esc(mask(e.userAgent))}">${h(e.userAgent)}</td>`,
+        `<td class="log-referer" title="${escapeHtml(mask(e.referer))}">${h(e.referer)}</td>`,
+        `<td class="log-ua" title="${escapeHtml(mask(e.userAgent))}">${h(e.userAgent)}</td>`,
       );
     }
     return `<tr data-row-index="${i}">${tds.join('')}</tr>`;
@@ -219,7 +177,7 @@ function renderSearchBar(query: string, totalMatches: number | null): string {
     ? `<button class="chunk-search-clear" title="Clear search">&times;</button>`
     : '';
   return `<div class="chunk-search">
-    <input class="chunk-search-input" type="text" placeholder="Search in file..." value="${esc(query)}" aria-label="Search in file">
+    <input class="chunk-search-input" type="text" placeholder="Search in file..." value="${escapeHtml(query)}" aria-label="Search in file">
     ${clearBtn}
     ${matchInfo}
   </div>`;
@@ -312,10 +270,12 @@ export class ChunkedTable {
     return Math.max(1, Math.ceil(dataIdx / PAGE_SIZE));
   }
 
-  isLogUnknown(): boolean {
-    // Returns true when ChunkedTable cannot render the log itself and the caller
-    // should fall back to the full-file viewer. Includes Laravel logs, which
-    // require multi-line entry parsing that doesn't fit the page-based fetcher.
+  /**
+   * True when this is a log ChunkedTable cannot page through itself — an
+   * unknown format, or Laravel, whose multi-line entries don't fit the
+   * page-based fetcher — so the caller should use the full-file viewer.
+   */
+  needsFullFileFallback(): boolean {
     return this.meta.kind === 'log' && (this.logFormat === 'unknown' || this.logFormat === 'laravel');
   }
 
@@ -400,7 +360,7 @@ export class ChunkedTable {
 
   private showError(error: unknown, requestId: number): void {
     if (requestId !== this.requestId || !this.isCurrent()) return;
-    const message = esc(error instanceof Error ? error.message : 'Unable to load data');
+    const message = escapeHtml(error instanceof Error ? error.message : 'Unable to load data');
     const tbody = this.container.querySelector('.chunk-tbody');
     if (tbody) tbody.innerHTML = `<tr><td colspan="99" class="error-banner">${message}</td></tr>`;
     else this.container.innerHTML = `<p class="error-banner">${message}</p>`;
@@ -469,7 +429,7 @@ export class ChunkedTable {
 
       const entries: LogEntry[] = [];
       for (const m of result.matches) {
-        const entry = parseLogLine(m.text, this.logFormat);
+        const entry = parseAccessLogLine(m.text, this.logFormat);
         if (entry) entries.push(entry);
       }
       tbodyHtml = renderLogRows(entries, isCombined, query, this.maskValue);
@@ -551,11 +511,11 @@ export class ChunkedTable {
       const lines = chunkText.split('\n').filter((l) => l.trim() !== '');
       const entries: LogEntry[] = [];
       for (const line of lines) {
-        const entry = parseLogLine(line, this.logFormat);
+        const entry = parseAccessLogLine(line, this.logFormat);
         if (entry) entries.push(entry);
       }
       tbodyHtml = renderLogRows(entries, isCombined, '', this.maskValue);
-      infoHtml = `${this.meta.totalLines.toLocaleString()} lines &bull; Format: ${esc(this.logFormat)} (chunked)`;
+      infoHtml = `${this.meta.totalLines.toLocaleString()} lines &bull; Format: ${escapeHtml(this.logFormat)} (chunked)`;
     }
 
     const totalRows = Math.max(0, kind === 'csv' ? this.meta.totalLines - 1 : this.meta.totalLines);
@@ -600,7 +560,7 @@ export class ChunkedTable {
 
   private buildThead(cols: string[], withRowNum = false): string {
     const rowNumTh = withRowNum ? `<th class="csv-row-num-header" aria-label="Row number">#</th>` : '';
-    return rowNumTh + cols.map((f) => `<th>${esc(f)}</th>`).join('');
+    return rowNumTh + cols.map((f) => `<th>${escapeHtml(f)}</th>`).join('');
   }
 
   /** Highlight + scroll to the row with this `data-line` once it is on the

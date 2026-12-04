@@ -8,6 +8,8 @@
  */
 
 import { renderJsonTree } from './json-tree';
+import { escapeHtml } from './html-escape';
+import type { SecretMasker } from './secret-mask';
 
 const MAX_TABLE_ROWS = 1000;
 
@@ -39,7 +41,6 @@ export interface LogEntry {
 }
 
 export type LogFormat = 'combined' | 'common' | 'laravel' | 'unknown';
-type SecretMasker = (value: string, key?: string) => string;
 
 function parseRequest(req: string): { method: string; path: string; protocol: string } {
   const parts = req.split(' ');
@@ -62,7 +63,8 @@ export function detectLogFormat(content: string): LogFormat {
   return 'unknown';
 }
 
-function parseLine(line: string, format: LogFormat): LogEntry | null {
+/** Parse one Combined / Common access-log line; null when it does not match `format`. */
+export function parseAccessLogLine(line: string, format: LogFormat): LogEntry | null {
   const raw = line;
 
   if (format === 'combined') {
@@ -92,7 +94,8 @@ function parseLine(line: string, format: LogFormat): LogEntry | null {
   return null;
 }
 
-function statusClass(status: string): string {
+/** CSS class for an HTTP status code (2xx … 5xx); '' for anything else. */
+export function statusClass(status: string): string {
   const code = parseInt(status, 10);
   if (code >= 200 && code < 300) return 'log-status-2xx';
   if (code >= 300 && code < 400) return 'log-status-3xx';
@@ -101,9 +104,6 @@ function statusClass(status: string): string {
   return '';
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 // ---------- Laravel ----------
 
@@ -308,14 +308,14 @@ function renderLaravelTable(content: string, maskValue?: SecretMasker): string {
 
     const summary = maskValue ? maskValue(preview.summary, 'message') : preview.summary;
     const summaryHtml = expandable
-      ? `<button class="laravel-expand" type="button" aria-expanded="false" aria-label="Toggle details" tabindex="0">▶</button><span class="laravel-msg-text">${esc(summary)}</span>`
-      : `<span class="laravel-msg-text">${esc(summary)}</span>`;
+      ? `<button class="laravel-expand" type="button" aria-expanded="false" aria-label="Toggle details" tabindex="0">▶</button><span class="laravel-msg-text">${escapeHtml(summary)}</span>`
+      : `<span class="laravel-msg-text">${escapeHtml(summary)}</span>`;
 
     const mainRow = `<tr class="laravel-row" data-row="${i}" data-line="${lineNum}">
       <td class="log-line-num" data-line="${lineNum}" role="button" tabindex="0" title="Click to copy link to line ${lineNum}">${lineNum}</td>
-      <td class="log-ts">${esc(entry.timestamp)}</td>
-      <td><span class="log-level ${lvCls}">${esc(entry.level)}</span></td>
-      <td class="log-channel">${esc(entry.channel)}</td>
+      <td class="log-ts">${escapeHtml(entry.timestamp)}</td>
+      <td><span class="log-level ${lvCls}">${escapeHtml(entry.level)}</span></td>
+      <td class="log-channel">${escapeHtml(entry.channel)}</td>
       <td class="laravel-msg">${summaryHtml}</td>
     </tr>`;
 
@@ -325,12 +325,12 @@ function renderLaravelTable(content: string, maskValue?: SecretMasker): string {
       if (preview.parsedJson != null && preview.jsonText) {
         const tree = renderJsonTree(preview.jsonText, maskValue);
         if (tree) parts.push(`<div class="laravel-detail-json">${tree}</div>`);
-        else parts.push(`<pre class="laravel-detail-pre">${esc(maskValue ? maskValue(preview.jsonText, 'json') : preview.jsonText)}</pre>`);
+        else parts.push(`<pre class="laravel-detail-pre">${escapeHtml(maskValue ? maskValue(preview.jsonText, 'json') : preview.jsonText)}</pre>`);
       } else if (preview.jsonText) {
-        parts.push(`<pre class="laravel-detail-pre">${esc(maskValue ? maskValue(preview.jsonText, 'json') : preview.jsonText)}</pre>`);
+        parts.push(`<pre class="laravel-detail-pre">${escapeHtml(maskValue ? maskValue(preview.jsonText, 'json') : preview.jsonText)}</pre>`);
       }
       if (preview.detailText) {
-        parts.push(`<pre class="laravel-detail-pre">${esc(maskValue ? maskValue(preview.detailText, 'detail') : preview.detailText)}</pre>`);
+        parts.push(`<pre class="laravel-detail-pre">${escapeHtml(maskValue ? maskValue(preview.detailText, 'detail') : preview.detailText)}</pre>`);
       }
       detailRow = `<tr class="laravel-row-detail" data-row="${i}" hidden>
         <td colspan="5">${parts.join('')}</td>
@@ -349,7 +349,7 @@ function renderLaravelTable(content: string, maskValue?: SecretMasker): string {
     : '';
 
   return `<div class="csv-view log-view laravel-log-view">
-    <div class="csv-info">${esc(totalLabel)} &bull; Format: laravel</div>
+    <div class="csv-info">${escapeHtml(totalLabel)} &bull; Format: laravel</div>
     ${truncBanner}
     <div class="csv-table-wrap">
       <table class="csv-table laravel-table">
@@ -383,7 +383,7 @@ function renderAccessLogTable(content: string, format: 'combined' | 'common', ma
   const unparsed: number[] = [];
 
   tableItems.forEach(({ line, origLine }) => {
-    const entry = parseLine(line, format);
+    const entry = parseAccessLogLine(line, format);
     if (entry) {
       entries.push(entry);
       entryLineNums.push(origLine);
@@ -405,7 +405,7 @@ function renderAccessLogTable(content: string, format: 'combined' | 'common', ma
 
   const ths = [
     `<th class="log-line-num-head" aria-label="Line number">#</th>`,
-    ...headerCols.map((h) => `<th data-col="${esc(h)}" role="columnheader" aria-sort="none">${esc(h)}<span class="sort-indicator" aria-hidden="true"></span></th>`),
+    ...headerCols.map((h) => `<th data-col="${escapeHtml(h)}" role="columnheader" aria-sort="none">${escapeHtml(h)}<span class="sort-indicator" aria-hidden="true"></span></th>`),
   ].join('');
 
   const trs = entries
@@ -414,18 +414,18 @@ function renderAccessLogTable(content: string, format: 'combined' | 'common', ma
       const lineNum = entryLineNums[i];
       const lineTd = `<td class="log-line-num" data-line="${lineNum}" role="button" tabindex="0" title="Click to copy link to line ${lineNum}">${lineNum}</td>`;
       const baseTds = [
-        `<td>${esc(maskValue ? maskValue(e.ip, 'ip') : e.ip)}</td>`,
-        `<td>${esc(maskValue ? maskValue(e.user, 'user') : e.user)}</td>`,
-        `<td class="log-ts">${esc(e.timestamp)}</td>`,
-        `<td><span class="log-method log-method-${esc(e.method.toLowerCase())}">${esc(e.method)}</span></td>`,
-        `<td class="log-path" title="${esc(maskValue ? maskValue(e.path, 'path') : e.path)}">${esc(maskValue ? maskValue(e.path, 'path') : e.path)}</td>`,
-        `<td><span class="log-status ${sc}">${esc(e.status)}</span></td>`,
-        `<td class="log-num">${esc(e.size)}</td>`,
+        `<td>${escapeHtml(maskValue ? maskValue(e.ip, 'ip') : e.ip)}</td>`,
+        `<td>${escapeHtml(maskValue ? maskValue(e.user, 'user') : e.user)}</td>`,
+        `<td class="log-ts">${escapeHtml(e.timestamp)}</td>`,
+        `<td><span class="log-method log-method-${escapeHtml(e.method.toLowerCase())}">${escapeHtml(e.method)}</span></td>`,
+        `<td class="log-path" title="${escapeHtml(maskValue ? maskValue(e.path, 'path') : e.path)}">${escapeHtml(maskValue ? maskValue(e.path, 'path') : e.path)}</td>`,
+        `<td><span class="log-status ${sc}">${escapeHtml(e.status)}</span></td>`,
+        `<td class="log-num">${escapeHtml(e.size)}</td>`,
       ];
       const extraTds = isCombined
         ? [
-            `<td class="log-referer" title="${esc(maskValue ? maskValue(e.referer, 'referer') : e.referer)}">${esc(maskValue ? maskValue(e.referer, 'referer') : e.referer)}</td>`,
-            `<td class="log-ua" title="${esc(maskValue ? maskValue(e.userAgent, 'userAgent') : e.userAgent)}">${esc(maskValue ? maskValue(e.userAgent, 'userAgent') : e.userAgent)}</td>`,
+            `<td class="log-referer" title="${escapeHtml(maskValue ? maskValue(e.referer, 'referer') : e.referer)}">${escapeHtml(maskValue ? maskValue(e.referer, 'referer') : e.referer)}</td>`,
+            `<td class="log-ua" title="${escapeHtml(maskValue ? maskValue(e.userAgent, 'userAgent') : e.userAgent)}">${escapeHtml(maskValue ? maskValue(e.userAgent, 'userAgent') : e.userAgent)}</td>`,
           ]
         : [];
       return `<tr data-row-index="${i}" data-line="${lineNum}">${[lineTd, ...baseTds, ...extraTds].join('')}</tr>`;
@@ -446,7 +446,7 @@ function renderAccessLogTable(content: string, format: 'combined' | 'common', ma
     : '';
 
   return `<div class="csv-view log-view">
-    <div class="csv-info">${esc(totalLabel)} &bull; Format: ${esc(format)}</div>
+    <div class="csv-info">${escapeHtml(totalLabel)} &bull; Format: ${escapeHtml(format)}</div>
     ${warnBanner}${truncBanner}
     <div class="csv-table-wrap">
       <table class="csv-table csv-sortable">
