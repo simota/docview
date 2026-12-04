@@ -21,21 +21,25 @@ mdv ./docs
 
 ## Supported Formats
 
-- **Markdown** (.md) — GFM, footnotes, front-matter, GitHub Alerts, containers
+- **Markdown** (.md, .markdown, .mdx, .txt) — GFM, footnotes, front-matter, GitHub Alerts, containers, Marp slides
 - **Math** — KaTeX ($...$, $$...$$)
-- **Diagrams** — Mermaid (flowcharts, sequence, class diagrams, etc.)
-- **YAML** (.yaml, .yml) — interactive tree viewer
-- **JSON** (.json) — foldable tree viewer
+- **Diagrams** — Mermaid in Markdown and standalone .mmd / .mermaid files
+- **HTML** (.html, .htm) — sandboxed iframe preview with source view
+- **YAML / JSON** (.yaml, .yml, .json) — collapsible tree viewer
 - **CSV / TSV** (.csv, .tsv) — sortable table with Table/Source toggle
-- **JSONL / NDJSON** (.jsonl, .ndjson) — streaming JSON table viewer
-- **Access Logs** (.log) — Apache/nginx Combined/Common format with status color coding
-- **Config** (.toml, .ini, .conf, .env, .cfg) — syntax-highlighted viewer
-- **Images** (.png, .jpg, .gif, .webp, .svg)
+- **JSONL / NDJSON** (.jsonl, .ndjson) — JSON table viewer
+- **Logs** (.log) — Apache/nginx Combined/Common access logs and Laravel logs
+- **Crontab** (.cron, .crontab, files named crontab) — schedule table and timeline
+- **Config** (.toml, .ini, .conf, .env, .cfg, .properties) — syntax-highlighted viewer
+- **Images** (.png, .jpg, .jpeg, .gif, .svg, .webp, .bmp, .ico) and **videos** (.mp4, .m4v, .webm, .ogv, .mov) — album / gallery view
+- **PDF** (.pdf) and **Office / iWork** (.xls, .xlsx, .ppt, .pptx, .numbers, .pages, .key) — PDF in the browser viewer; Office files open in the OS app
+
+The authoritative list is `docview --help` (generated from `lib/file-types.mjs`).
 
 ## Key Features
 
 - **Live Reload** — SSE-based file watching via Chokidar; browser auto-reloads on save
-- **Dark Mode** — system preference detection + localStorage persistence
+- **Themes** — light / dark (initially following the OS setting) plus reading themes; the choice is persisted
 - **File Tree** — hierarchical sidebar navigation
 - **Tab Management** — open multiple files simultaneously in tabs
 - **Full-Text Search** — grep-based search across entire served directory
@@ -51,19 +55,21 @@ mdv ./docs
 
 ## Technical Specifications
 
-- **Runtime:** Node.js 18+
+- **Runtime:** Node.js 22.22+
 - **Architecture:** Stateless `node:http` server + Vanilla TypeScript SPA (no frontend framework)
 - **Security:** Path traversal prevention (symlink check), CSP headers, CORS restricted to localhost, Host header allowlist (DNS rebinding) and cross-origin write rejection (CSRF), CSP sandbox for directly opened HTML/SVG and remote responses, DOMPurify HTML sanitization
 - **License:** MIT
-- **Package:** Available on npm as `docview`
+- **Install:** from GitHub — `npx github:simota/docview` or `npm install -g github:simota/docview` (not published to the npm registry)
 
-## API Endpoints (Server)
+## API Endpoints (Server, main ones)
 
 - `GET /api/tree` — recursive file tree JSON
-- `GET /api/file?path=` — file content (with security checks); supports `offset` and `limit` params for line-range reads
-- `GET /api/file/meta?path=` — file metadata (size, estimated line count) without reading the full file
-- `GET /api/file/search?path=&q=` — in-file grep search with pagination for chunked mode
-- `GET /api/search?q=` — full-text grep across served directory
+- `GET /api/file?path=` — file content (with security checks); `offset` (0-based line) and `limit` params for line-range reads
+- `GET /api/file/meta?path=` — size, mtime and line count (estimated above 1 MB) without reading the full file
+- `GET /api/file/search?path=&q=` — in-file search with pagination for chunked mode
+- `GET /api/search?q=` — full-text search across the served directory
+- `GET /api/backlinks?path=` / `GET /api/links/check?path=` — backlinks and broken-link report
+- `GET /api/git/status` / `log` / `show` — read-only Git history
 - `GET /api/watch` — SSE stream for live reload
 - `GET /api/custom-css` — loads `.docview.css` from served directory
 
@@ -82,6 +88,5 @@ mdv ./docs
 ## Links
 
 - GitHub: https://github.com/simota/docview
-- npm: https://www.github.com/simota/docview
 - Landing Page: https://simota.github.io/docview/
 - License: MIT (https://opensource.org/licenses/MIT)

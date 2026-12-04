@@ -1,6 +1,13 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  // `npm run dev` serves only the frontend. The API comes from a DocView server
+  // started separately on its default port: `node server.mjs <dir>`.
+  server: {
+    proxy: {
+      '/api': 'http://localhost:4000',
+    },
+  },
   build: {
     chunkSizeWarningLimit: 3000,
     // Exclude the mermaid chunk from <link rel="modulepreload"> injection.
