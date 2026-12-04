@@ -4,12 +4,35 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile, fork } from 'node:child_process';
+import { EXTENSIONS_BY_TYPE, CRON_FILENAMES } from '../lib/file-types.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const pkgPath = join(__dirname, '..', 'package.json');
 const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
 
 const args = process.argv.slice(2);
+
+// --help groups the shared file-type table (lib/file-types.mjs) by label.
+const FORMAT_GROUPS = [
+  ['Markdown', ['markdown']],
+  ['HTML', ['html']],
+  ['Diagrams', ['mermaid']],
+  ['Data', ['data', 'jsonl', 'csv']],
+  ['Config', ['config']],
+  ['Logs', ['log']],
+  ['Crontab', ['cron']],
+  ['Images', ['image']],
+  ['Videos', ['video']],
+  ['Documents', ['pdf', 'office']],
+];
+
+function formatList() {
+  return FORMAT_GROUPS.map(([label, types]) => {
+    const names = types.flatMap((type) => EXTENSIONS_BY_TYPE[type]);
+    if (types.includes('cron')) names.push(...CRON_FILENAMES);
+    return `    ${label.padEnd(10)} ${names.join(' ')}`;
+  }).join('\n');
+}
 
 // Help
 if (args.includes('--help') || args.includes('-h')) {
@@ -47,16 +70,7 @@ if (args.includes('--help') || args.includes('-h')) {
     -v, --version             Show version
 
   Supported formats:
-    Markdown   .md .markdown .mdx .txt
-    HTML       .html .htm
-    Diagrams   .mmd .mermaid
-    Data       .json .jsonl .ndjson .yaml .yml .csv .tsv
-    Config     .toml .ini .conf .env .cfg .properties
-    Logs       .log
-    Crontab    .cron .crontab crontab
-    Images     .png .jpg .jpeg .gif .svg .webp .bmp .ico
-    Videos     .mp4 .m4v .webm .ogv .mov
-    Documents  .pdf .xls .xlsx .ppt .pptx .numbers .pages .key
+${formatList()}
 
   Examples:
     docview                  # View current directory

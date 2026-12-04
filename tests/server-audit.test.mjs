@@ -278,6 +278,20 @@ test('CSV record pagination detects semicolon delimiters before splitting quoted
   assert.deepEqual(search.matches, [{ lineNum: 1, text: '1;"hello\nworld"' }]);
 });
 
+test('line-range reads and in-file search decode like a full read when non-UTF-8 text starts late', async (t) => {
+  // 日本語テキスト in Shift_JIS, after more than 4 KB of plain ASCII rows.
+  const sjis = Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x83, 0x65, 0x83, 0x4c, 0x83, 0x58, 0x83, 0x67]);
+  const rows = Array.from({ length: 40 }, () => Buffer.concat([Buffer.from('x,'), sjis, Buffer.from('\n')]));
+  await writeFile(join(docs, 'late-sjis.csv'), Buffer.concat([Buffer.from('a,b\n'), Buffer.from('1,2\n'.repeat(1500)), ...rows]));
+  const server = await startServer(t);
+  const full = await (await server.request('/api/file?path=late-sjis.csv')).text();
+  assert.ok(full.endsWith('x,日本語テキスト\n'));
+  const lastPage = await (await server.request('/api/file?path=late-sjis.csv&offset=1540&limit=1')).text();
+  assert.equal(lastPage, 'x,日本語テキスト');
+  const search = await (await server.request(`/api/file/search?path=late-sjis.csv&q=${encodeURIComponent('テキスト')}`)).json();
+  assert.equal(search.totalMatches, 40);
+});
+
 test('ignore patterns support literal-safe single-character wildcards', async (t) => {
   const directory = join(fixture, 'ignore');
   await mkdir(directory);

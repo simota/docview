@@ -163,19 +163,19 @@ flowchart TD
     '</body></html>',
   ].join('\n'));
 
-  mkdirSync('/tmp/md-test-docs/html-assets', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/html-assets/theme.css', [
+  mkdirSync(`${DIR}/html-assets`, { recursive: true });
+  writeFileSync(`${DIR}/html-assets/theme.css`, [
     '#linked-style-target {',
     '  color: rgb(14, 116, 144);',
     '  background-image: url("./badge.svg");',
     '}',
   ].join('\n'));
-  writeFileSync('/tmp/md-test-docs/html-assets/badge.svg', [
+  writeFileSync(`${DIR}/html-assets/badge.svg`, [
     '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">',
     '<rect width="4" height="4" fill="#0e7490"/>',
     '</svg>',
   ].join(''));
-  writeFileSync('/tmp/md-test-docs/html-assets/inline-badge.svg', [
+  writeFileSync(`${DIR}/html-assets/inline-badge.svg`, [
     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">',
     '<rect width="24" height="24" fill="#0ea5e9"/>',
     '</svg>',
@@ -219,18 +219,18 @@ flowchart TD
 
   // Office fixtures: minimal binary placeholders. DocView lists and serves
   // these files, but intentionally does not parse or preview Office formats.
-  writeFileSync('/tmp/md-test-docs/budget.xlsx', Buffer.from('PK\x03\x04docview-xlsx-fixture', 'binary'));
-  writeFileSync('/tmp/md-test-docs/legacy.xls', Buffer.from('docview-xls-fixture', 'utf-8'));
-  writeFileSync('/tmp/md-test-docs/deck.pptx', Buffer.from('PK\x03\x04docview-pptx-fixture', 'binary'));
-  writeFileSync('/tmp/md-test-docs/slides.ppt', Buffer.from('docview-ppt-fixture', 'utf-8'));
-  writeFileSync('/tmp/md-test-docs/ledger.numbers', Buffer.from('PK\x03\x04docview-numbers-fixture', 'binary'));
-  writeFileSync('/tmp/md-test-docs/report.pages', Buffer.from('PK\x03\x04docview-pages-fixture', 'binary'));
-  mkdirSync('/tmp/md-test-docs/keynote.key', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/keynote.key/index.apxl', 'docview-keynote-package-fixture');
+  writeFileSync(`${DIR}/budget.xlsx`, Buffer.from('PK\x03\x04docview-xlsx-fixture', 'binary'));
+  writeFileSync(`${DIR}/legacy.xls`, Buffer.from('docview-xls-fixture', 'utf-8'));
+  writeFileSync(`${DIR}/deck.pptx`, Buffer.from('PK\x03\x04docview-pptx-fixture', 'binary'));
+  writeFileSync(`${DIR}/slides.ppt`, Buffer.from('docview-ppt-fixture', 'utf-8'));
+  writeFileSync(`${DIR}/ledger.numbers`, Buffer.from('PK\x03\x04docview-numbers-fixture', 'binary'));
+  writeFileSync(`${DIR}/report.pages`, Buffer.from('PK\x03\x04docview-pages-fixture', 'binary'));
+  mkdirSync(`${DIR}/keynote.key`, { recursive: true });
+  writeFileSync(`${DIR}/keynote.key/index.apxl`, 'docview-keynote-package-fixture');
 
   // PDF fixture: minimal single-page document (no xref table — viewers rebuild it).
   // The comment token must never surface in full-text search results.
-  writeFileSync('/tmp/md-test-docs/manual.pdf', [
+  writeFileSync(`${DIR}/manual.pdf`, [
     '%PDF-1.4',
     '% DOCVIEWPDFTOKEN',
     '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
@@ -252,8 +252,8 @@ flowchart TD
   ].join('\n'));
 
   // Nested directory files for tab disambiguation test.
-  mkdirSync('/tmp/md-test-docs/subdir', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/subdir/README.md', '# Subdir Readme\n\nThis is the subdir readme.\n');
+  mkdirSync(`${DIR}/subdir`, { recursive: true });
+  writeFileSync(`${DIR}/subdir/README.md`, '# Subdir Readme\n\nThis is the subdir readme.\n');
 
   // ---- Ignore-aware scoping fixtures ----
   // Built-in ignored build/dependency dirs — their contents must NEVER appear
@@ -272,52 +272,52 @@ flowchart TD
 
   // ---- Album view fixtures ----
   // images/ — 3 direct images for grid rendering tests.
-  mkdirSync('/tmp/md-test-docs/images', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/images/a.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/images/b.jpg', TINY_JPG);
-  writeFileSync('/tmp/md-test-docs/images/c.svg', TINY_SVG);
+  mkdirSync(`${DIR}/images`, { recursive: true });
+  writeFileSync(`${DIR}/images/a.png`, TINY_PNG);
+  writeFileSync(`${DIR}/images/b.jpg`, TINY_JPG);
+  writeFileSync(`${DIR}/images/c.svg`, TINY_SVG);
 
   // images/nested/ — 1 extra image for recursive scan test.
   // Kept under images/ so it does not pollute the global file-search autocomplete
   // used by url-bar.spec.ts (which searches for 'sub' and expects subdir/README.md
   // to be the first candidate).
-  mkdirSync('/tmp/md-test-docs/images/nested', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/images/nested/d.png', TINY_PNG);
+  mkdirSync(`${DIR}/images/nested`, { recursive: true });
+  writeFileSync(`${DIR}/images/nested/d.png`, TINY_PNG);
 
   // Remove stale subdir/d.png that an earlier setup iteration may have created.
   // Leaving it would pollute url-bar autocomplete ('sub' search returns d.png first).
-  rmSync('/tmp/md-test-docs/subdir/d.png', { force: true });
+  rmSync(`${DIR}/subdir/d.png`, { force: true });
 
   // empty-dir/ — 0 images for the "no images" message test.
   // Note: buildTree excludes empty directories from the file tree, so this
   // directory only appears in album API tests, not in filetree UI tests.
-  mkdirSync('/tmp/md-test-docs/empty-dir', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/empty-dir/.gitkeep', '');
+  mkdirSync(`${DIR}/empty-dir`, { recursive: true });
+  writeFileSync(`${DIR}/empty-dir/.gitkeep`, '');
 
   // gallery4/ — 4 direct images for compare-grid 4-pane tests.
   // Kept separate from images/ to avoid breaking existing album tests that
   // assume images/ has exactly 3 direct images.
-  mkdirSync('/tmp/md-test-docs/gallery4', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/gallery4/g1.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/gallery4/g2.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/gallery4/g3.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/gallery4/g4.png', TINY_PNG);
+  mkdirSync(`${DIR}/gallery4`, { recursive: true });
+  writeFileSync(`${DIR}/gallery4/g1.png`, TINY_PNG);
+  writeFileSync(`${DIR}/gallery4/g2.png`, TINY_PNG);
+  writeFileSync(`${DIR}/gallery4/g3.png`, TINY_PNG);
+  writeFileSync(`${DIR}/gallery4/g4.png`, TINY_PNG);
 
   // compare-special/ — filenames that exercise compare hash parsing.
-  mkdirSync('/tmp/md-test-docs/compare-special', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/compare-special/foo,bar.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/compare-special/100%.png', TINY_PNG);
+  mkdirSync(`${DIR}/compare-special`, { recursive: true });
+  writeFileSync(`${DIR}/compare-special/foo,bar.png`, TINY_PNG);
+  writeFileSync(`${DIR}/compare-special/100%.png`, TINY_PNG);
 
   // gallery-many/ — 6 images to verify selection cap removal for Download/Print.
-  mkdirSync('/tmp/md-test-docs/gallery-many', { recursive: true });
+  mkdirSync(`${DIR}/gallery-many`, { recursive: true });
   for (let i = 1; i <= 6; i++) {
-    writeFileSync(`/tmp/md-test-docs/gallery-many/m${i}.png`, TINY_PNG);
+    writeFileSync(`${DIR}/gallery-many/m${i}.png`, TINY_PNG);
   }
 
   // aspect-ratio/ — portrait and landscape images for tile fit regression tests.
-  mkdirSync('/tmp/md-test-docs/aspect-ratio', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/aspect-ratio/landscape.svg', LANDSCAPE_SVG);
-  writeFileSync('/tmp/md-test-docs/aspect-ratio/portrait.svg', PORTRAIT_SVG);
+  mkdirSync(`${DIR}/aspect-ratio`, { recursive: true });
+  writeFileSync(`${DIR}/aspect-ratio/landscape.svg`, LANDSCAPE_SVG);
+  writeFileSync(`${DIR}/aspect-ratio/portrait.svg`, PORTRAIT_SVG);
 
   // Apache-style combined access log with one unparseable line in the middle.
   // Used to verify the log table's `#` column uses the original file-line
@@ -392,16 +392,16 @@ flowchart TD
   // ---- Video support Phase 1 fixtures ----
 
   // videos/ — video-only directory: 2 mp4 files + 1 mkv (excluded from gallery).
-  mkdirSync('/tmp/md-test-docs/videos', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/videos/clip1.mp4', TINY_MP4);
-  writeFileSync('/tmp/md-test-docs/videos/clip2.mp4', TINY_MP4);
+  mkdirSync(`${DIR}/videos`, { recursive: true });
+  writeFileSync(`${DIR}/videos/clip1.mp4`, TINY_MP4);
+  writeFileSync(`${DIR}/videos/clip2.mp4`, TINY_MP4);
   // notes.mkv: mkv is intentionally unsupported — must NOT appear in /api/gallery.
-  writeFileSync('/tmp/md-test-docs/videos/notes.mkv', Buffer.from('0x1a45dfa3', 'utf-8'));
+  writeFileSync(`${DIR}/videos/notes.mkv`, Buffer.from('0x1a45dfa3', 'utf-8'));
 
   // mixed/ — directory with both image and video files.
-  mkdirSync('/tmp/md-test-docs/mixed', { recursive: true });
-  writeFileSync('/tmp/md-test-docs/mixed/photo1.png', TINY_PNG);
-  writeFileSync('/tmp/md-test-docs/mixed/clip3.mp4', TINY_MP4);
+  mkdirSync(`${DIR}/mixed`, { recursive: true });
+  writeFileSync(`${DIR}/mixed/photo1.png`, TINY_PNG);
+  writeFileSync(`${DIR}/mixed/clip3.mp4`, TINY_MP4);
 
   // ---- Regression fixtures (regression.spec.ts) ----
   // Pre-create the live-reload fixture so the in-test rewrite emits `change`
