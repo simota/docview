@@ -1,6 +1,8 @@
 # 動画ファイル対応 設計書
 
-> Status: Draft / Author: Scribe / Target: docview (`mdv`)
+> Status: Implemented (Phase 1) / Author: Scribe / Target: docview (`mdv`)
+>
+> 実装との差分 (2026-12 時点): `/api/album` は `/api/gallery` を呼ぶラッパーではなく、同じ収集処理を共有して旧レスポンス形 (`images`、`kind` なし) を返す。`/api/gallery` のレスポンスは `{ dir, total, truncated, items }` で、§5 の `root` フィールドはない (`dir` と同値の重複だったため削除)。対応拡張子は `lib/file-types.mjs` が正。以下の本文は設計時の記録。
 > 既存の画像アルバム機能 (`src/album-viewer.ts`, `loadAlbumView`) を出発点とした動画一覧・詳細表示の追加設計。
 
 ---

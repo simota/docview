@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Git history: compare a file with `HEAD` or recent commits (`/api/git/log`, `/api/git/show`), Git change badges in the file tree and a "Git: 変更のみ" filter (`/api/git/status`).
 - Link check: broken relative links, images, reference definitions and wiki links across Markdown documents (`/api/links/check`), shown per document in the TOC panel and as a folder report.
 
+### Fixed
+
+- Line-range reads (`/api/file?offset=`), in-file search and line-count estimates detect the encoding from the same 200 KB sample as full reads, so non-UTF-8 text (e.g. Shift_JIS) that starts after an ASCII preamble is no longer garbled in chunked mode.
+- Files under `cron.d/` with a known extension (e.g. `cron.d/diagram.png`) open in their own viewer instead of the crontab viewer.
+- Copy buttons report a rejected clipboard write instead of showing success; browsers with blocked storage no longer throw on saved preferences.
+
+### Changed
+
+- The file-type table lives in `lib/file-types.mjs` and drives the server, the viewer, the file picker and `--help` (which now lists every extension).
+- `/api/gallery` no longer returns `root` (it always equalled `dir`); legacy `/api/album` is unchanged.
+- JSON error responses consistently carry `charset=utf-8` and `Cache-Control: no-store`.
+- `npm run dev` proxies `/api` to a DocView server on port 4000; the `preview` and `prepublishOnly` scripts and `.npmignore` were removed (`files` in `package.json` defines the package).
+
+See `docs/audit-2026-12-04-clarity.md`.
+
 ### Performance
 
 - Text decoding skips the encoding detector for plain-ASCII files (which decode identically under every supported encoding): full-text search, backlinks and file loading spend far less CPU.

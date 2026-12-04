@@ -106,7 +106,7 @@
         "name": "セキュリティは安全ですか？",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "ローカル環境のみで動作し、外部への通信は一切行いません。パストラバーサル防止、CSPヘッダー、CORS制限（localhost限定）を実装しています。"
+          "text": "文書はローカルから配信し、外部へ送信しません。外部への通信は、ブラウザーが読み込む Web フォント（Google Fonts）と、URL バーでリモート URL を開いたときの取得（--no-remote で無効化）だけです。パストラバーサル防止、CSPヘッダー、CORS制限（localhost限定）、Host ヘッダー検証（DNS リバインディング対策）、クロスオリジン POST の拒否を実装しています。"
         }
       },
       {
@@ -1430,7 +1430,6 @@
       </a>
       <div class="nav-badges" aria-label="バッジ">
         <a href="https://github.com/simota/docview/blob/main/LICENSE" class="nav-badge" target="_blank" rel="noopener">MIT</a>
-        <a href="https://www.github.com/simota/docview" class="nav-badge" target="_blank" rel="noopener">npm</a>
       </div>
       <nav class="nav-links" aria-label="セクションリンク">
         <a href="#features" class="nav-link">Features</a>
@@ -1557,8 +1556,8 @@
             </div>
             <div id="demo-output" style="opacity:0; margin-top: 8px;">
               <div class="terminal-line"><span style="color: var(--terminal-muted)">  npx: installed 1 package in 2.3s</span></div>
-              <div class="terminal-line"><span style="color: var(--terminal-muted)">  Serving directory: ./docs</span></div>
-              <div class="terminal-line"><span style="color: var(--terminal-green)">✓ DocView started → http://localhost:4000</span></div>
+              <div class="terminal-line"><span style="color: var(--terminal-muted)">  Watching:  ./docs</span></div>
+              <div class="terminal-line"><span style="color: var(--terminal-green)">  Server:    http://localhost:4000/</span></div>
               <div class="terminal-line"><span style="color: var(--terminal-green)">✓ Opening browser...</span></div>
               <div class="terminal-line" style="margin-top: 6px;">
                 <span class="live-badge" style="display:inline-flex">Watching for changes</span>
@@ -1594,7 +1593,7 @@
           <span class="benefit-number" aria-hidden="true">02</span>
           <span class="keyword">Zero Install</span>
           <h3>コマンド1本。30秒で起動できる。</h3>
-          <p><code style="font-family: var(--font-mono); font-size: 0.85em; background: var(--bg-secondary); padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);">npx github:simota/docview</code> でインストールなしに即起動。グローバルインストール（<code style="font-family: var(--font-mono); font-size: 0.85em; background: var(--bg-secondary); padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);">npm i -g docview</code>）にも対応しています。</p>
+          <p><code style="font-family: var(--font-mono); font-size: 0.85em; background: var(--bg-secondary); padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);">npx github:simota/docview</code> でインストールなしに即起動。グローバルインストール（<code style="font-family: var(--font-mono); font-size: 0.85em; background: var(--bg-secondary); padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);">npm i -g github:simota/docview</code>）にも対応しています。</p>
         </div>
         <div class="benefit-card reveal reveal-delay-3">
           <span class="benefit-number" aria-hidden="true">03</span>
@@ -1864,8 +1863,11 @@
         <details class="faq-item">
           <summary>セキュリティは大丈夫ですか？</summary>
           <div class="faq-answer">
-            ローカル環境のみで動作し、外部サーバーへの通信は一切行いません。
+            文書はローカルから配信し、外部へ送信しません。外部への通信は、ブラウザーが読み込む
+            Web フォント（Google Fonts）と、URL バーでリモート URL を開いたときの取得
+            （<code>--no-remote</code> で無効化）だけです。
             パストラバーサル防止（シンボリックリンクチェック）、CSPヘッダー、CORS制限（localhost限定）、
+            Host ヘッダー検証（DNS リバインディング対策）、クロスオリジン POST の拒否、
             DOMPurifyによるHTMLサニタイズを実装しています。
           </div>
         </details>
@@ -1934,7 +1936,6 @@
       </div>
       <div class="footer-links">
         <a href="https://github.com/simota/docview" class="footer-link" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://www.github.com/simota/docview" class="footer-link" target="_blank" rel="noopener">npm</a>
         <span class="footer-install" aria-label="グローバルインストールコマンド">npm install -g github:simota/docview</span>
       </div>
     </div>

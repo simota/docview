@@ -52,7 +52,7 @@ If the browser doesn't open, copy `http://localhost:4000` into any browser — i
 - **Office / iWork file handling** — lists Excel, PowerPoint, Numbers, Pages, and Keynote files, opens them in the OS default app from the local server, and keeps a download fallback for normal files. Browser WebViews cannot directly preview these formats without a conversion or app runtime
 - **PDF view** — renders `.pdf` files with the browser's built-in PDF viewer (streamed with HTTP Range support), plus open-in-new-tab / open-in-app / download actions
 - **File tree with auto-reload** — sidebar listing of all files in the served directory; changes are detected and reloaded automatically via file watching. Right-click an item for a context menu (copy path / file name / absolute path, open in split view)
-- **Dark / light theme** — toggle between themes; preference is persisted
+- **Themes** — light, dark and many reading themes (Paper, Solarized, Qiita, Zenn, Novel, …) from the toolbar theme menu; the first visit follows the OS light/dark setting and the choice is persisted
 - **Text size** — adjust document text from 50% to 200% in 10% steps; preference is persisted
 - **Table of contents** — auto-generated TOC sidebar from heading structure
 - **Search** — full-text search across all files in the directory
@@ -137,6 +137,10 @@ docview ./docs --no-open
 | `--single`            | With a file path, serve only that file: siblings are not listed, searched or watched. Use it when the file's directory holds a very large number of files | — |
 | `--host <address>`    | Bind address (`0.0.0.0` exposes it on the LAN) | `127.0.0.1` |
 | `--allowed-host <name>` | Also accept this `Host` header name, e.g. a LAN hostname (repeatable). IP addresses and `localhost` are always accepted; other names are refused to block DNS rebinding | — |
+| `--no-remote`         | Disable the remote URL fetcher (`Cmd/Ctrl + L` with an `http(s)://` URL) | — |
+| `--allow-private-remote` | Also let the remote fetcher reach private / loopback addresses | — |
+| `--remote-max-size <bytes>` | Largest remote response, in bytes | `5242880` (5 MB) |
+| `--remote-strict-tls` | Verify TLS certificates of remote URLs. By default verification is relaxed so self-signed or corporate-proxy certificates don't block fetches | — |
 | `-h`, `--help`        | Show help                           | —       |
 | `-v`, `--version`     | Show version                        | —       |
 
@@ -145,16 +149,22 @@ docview ./docs --no-open
 | Shortcut          | Action                              |
 |-------------------|-------------------------------------|
 | `Cmd/Ctrl + P`    | Quick file switcher                 |
-| `Cmd/Ctrl + Shift + F` | Full-text search               |
+| `Cmd/Ctrl + E`    | Recent files                        |
+| `Cmd/Ctrl + O`    | Open a local file                   |
+| `Cmd/Ctrl + L`    | Open by URL or path                 |
 | `Cmd/Ctrl + B`    | Toggle sidebar                      |
-| `Cmd/Ctrl + E`    | Toggle table of contents            |
-| `Cmd/Ctrl + Shift + E` | Toggle theme (dark / light)   |
+| `Cmd/Ctrl + Shift + F` | Full-text search               |
+| `/`               | Find in document                    |
+| `Cmd/Ctrl + J`    | Toggle table of contents            |
+| `Cmd/Ctrl + \`   | Toggle split view                   |
+| `Alt + Z`         | Toggle word wrap                    |
 | `Cmd/Ctrl + Shift + S` | Present as slides (Marp deck for `marp: true` files) |
+| `Cmd/Ctrl + Shift + E` | Export as HTML                 |
 | `D`               | Diff the current file (changes since opened, else Git `HEAD`) |
 | `n` / `p` (`j` / `k`) | Next / previous change in the diff view |
 | `u`               | Toggle side-by-side / unified diff  |
 | `Cmd/Ctrl + =` / `-` / `0` | Increase / decrease / reset document text size |
-| `?`               | Show keyboard shortcut help         |
+| `?`               | Show keyboard shortcut help (also lists album and lightbox keys) |
 | `↑` / `↓`         | Navigate file list / search results |
 
 ## Custom CSS
@@ -201,6 +211,10 @@ fixtures/**        # everything under fixtures/
 Use `npm ci` to reproduce the dependencies in `npm-shrinkwrap.json`. Installation
 also builds the frontend. Run `npm run test:unit`, `npm run check:contrast`, and,
 after `npx playwright install chromium`, `npm run test:e2e` to verify changes.
+
+For frontend work, run `node server.mjs /path/to/documents` (port 4000) and
+`npm run dev` side by side: the Vite dev server reloads the UI on save and
+proxies `/api` to that DocView server.
 
 To run the CLI using this checkout's fixed dependency tree, use
 `node bin/mdv.mjs /path/to/documents` after `npm ci`. In the npm 11.9 environment
