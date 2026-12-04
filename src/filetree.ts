@@ -1,3 +1,8 @@
+import { mediaKind } from './file-types';
+import { escapeHtml } from './html-escape';
+import { formatBytes } from './format-bytes';
+import { writeClipboard } from './clipboard';
+
 export interface FileNode {
   name: string;
   path: string;
@@ -31,12 +36,6 @@ function formatRelativeDate(iso: string): string {
   return `${Math.floor(dayDiff / 365)}y`;
 }
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
 
 function formatAbsolute(iso: string): string {
   const d = new Date(iso);
@@ -166,24 +165,10 @@ export function fileIcon(name: string): string {
 
 const ICON_DIR_CLOSED = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
 const ICON_DIR_OPEN = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="2" y1="10" x2="22" y2="10"/></svg>`;
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 const ICON_CHEVRON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 const ICON_ALBUM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`;
 
-// Image extensions matching server.mjs IMAGE_EXTENSIONS
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico']);
-// Video extensions matching server.mjs VIDEO_EXTENSIONS (.mkv intentionally excluded)
-const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.webm', '.ogv', '.mov']);
-
-function classifyMediaExt(name: string): 'image' | 'video' | null {
-  const ext = '.' + (name.split('.').pop()?.toLowerCase() ?? '');
-  if (IMAGE_EXTS.has(ext)) return 'image';
-  if (VIDEO_EXTS.has(ext)) return 'video';
-  return null;
-}
 
 function buildGalleryButtonAttrs(imageCount: number, videoCount: number, dirName: string): { title: string; ariaLabel: string; total: number } {
   const total = imageCount + videoCount;
@@ -323,7 +308,7 @@ export class FileTree {
 
   private async copyText(text: string, msg: string): Promise<void> {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboard(text);
       this.actions.notify?.(msg);
     } catch {
       this.actions.notify?.(`コピー: ${text}`);
@@ -578,7 +563,7 @@ export class FileTree {
         if (node.children) {
           for (const c of node.children) {
             if (c.type !== 'file') continue;
-            const kind = classifyMediaExt(c.name);
+            const kind = mediaKind(c.name);
             if (kind === 'image') imageCount++;
             else if (kind === 'video') videoCount++;
           }
@@ -588,12 +573,12 @@ export class FileTree {
         const albumBtnHtml = mediaCount > 0 && this.onAlbum
           ? (() => {
               const meta = buildGalleryButtonAttrs(imageCount, videoCount, node.name);
-              return `<button class="filetree-album-btn" title="${esc(meta.title)}" aria-label="${esc(meta.ariaLabel)}">${ICON_ALBUM}<span class="filetree-album-count">${mediaCount}</span></button>`;
+              return `<button class="filetree-album-btn" title="${escapeHtml(meta.title)}" aria-label="${escapeHtml(meta.ariaLabel)}">${ICON_ALBUM}<span class="filetree-album-count">${mediaCount}</span></button>`;
             })()
           : '';
 
         const renderDirInner = (open: boolean) =>
-          `<span class="filetree-chevron ${open ? 'open' : ''}">${ICON_CHEVRON}</span>${open ? ICON_DIR_OPEN : ICON_DIR_CLOSED}<span class="filetree-name">${esc(node.name)}</span>${this.gitBadge(node.path, 'dir')}${albumBtnHtml}`;
+          `<span class="filetree-chevron ${open ? 'open' : ''}">${ICON_CHEVRON}</span>${open ? ICON_DIR_OPEN : ICON_DIR_CLOSED}<span class="filetree-name">${escapeHtml(node.name)}</span>${this.gitBadge(node.path, 'dir')}${albumBtnHtml}`;
 
         item.innerHTML = renderDirInner(isOpen);
 
@@ -642,9 +627,9 @@ export class FileTree {
           const tooltipParts = [formatAbsolute(node.mtime)];
           if (typeof node.size === 'number') tooltipParts.push(formatBytes(node.size));
           const tooltip = tooltipParts.join(' · ');
-          metaHtml = `<span class="filetree-meta" title="${esc(tooltip)}">${esc(rel)}</span>`;
+          metaHtml = `<span class="filetree-meta" title="${escapeHtml(tooltip)}">${escapeHtml(rel)}</span>`;
         }
-        item.innerHTML = `<span class="filetree-chevron-spacer"></span>${fileIcon(node.name)}<span class="filetree-name">${esc(node.name)}</span>${this.gitBadge(node.path, 'file')}${metaHtml}`;
+        item.innerHTML = `<span class="filetree-chevron-spacer"></span>${fileIcon(node.name)}<span class="filetree-name">${escapeHtml(node.name)}</span>${this.gitBadge(node.path, 'file')}${metaHtml}`;
         if (this.activePath === node.path) {
           item.classList.add('active');
           item.setAttribute('aria-selected', 'true');

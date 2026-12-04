@@ -1,4 +1,6 @@
 import DOMPurify from 'dompurify';
+import { readPref, writePref } from './prefs';
+import { writeClipboard } from './clipboard';
 
 // --- Types matching /api/image/meta schema ---
 interface ImageMetaBasic {
@@ -274,7 +276,7 @@ export class ImageMetaPanel {
     wrapper.appendChild(panel);
 
     // Restore open state (FR-13)
-    const stored = localStorage.getItem(PANEL_OPEN_KEY);
+    const stored = readPref(PANEL_OPEN_KEY);
     const isOpen = stored !== 'false'; // default open
     panel.classList.toggle('imp-panel--open', isOpen);
     toggleBtn.setAttribute('aria-expanded', String(isOpen));
@@ -282,7 +284,7 @@ export class ImageMetaPanel {
     toggleBtn.addEventListener('click', () => {
       const open = panel.classList.toggle('imp-panel--open');
       toggleBtn.setAttribute('aria-expanded', String(open));
-      localStorage.setItem(PANEL_OPEN_KEY, String(open));
+      writePref(PANEL_OPEN_KEY, String(open));
       if (open && panel.querySelector('.imp-loading')) {
         void this.fetchAndRender(imagePath, panel);
       }
@@ -298,7 +300,7 @@ export class ImageMetaPanel {
       if (!btn) return;
       const value = btn.dataset.value ?? '';
       try {
-        await navigator.clipboard.writeText(value);
+        await writeClipboard(value);
         btn.textContent = '✓';
       } catch {
         btn.textContent = '✗';

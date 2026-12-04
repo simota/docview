@@ -1,5 +1,7 @@
 import Papa from 'papaparse';
 import { maskSecretValue, type SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
+import { writeClipboard } from './clipboard';
 
 /** Redact source cells using their header keys as well as token patterns. */
 export function maskCsvSecrets(content: string): string {
@@ -20,7 +22,7 @@ export function renderCsvTable(content: string, path: string, maskValue?: Secret
   });
 
   if (!result.data.length || !result.meta.fields?.length) {
-    return `<p class="error-banner">No data found in ${esc(path)}</p>`;
+    return `<p class="error-banner">No data found in ${escapeHtml(path)}</p>`;
   }
 
   const fields = result.meta.fields;
@@ -28,12 +30,12 @@ export function renderCsvTable(content: string, path: string, maskValue?: Secret
 
   // Row-number header (not sortable — excluded from sort by col-index offset)
   const rowNumTh = `<th class="csv-row-num-header" aria-label="Row number">#</th>`;
-  const ths = rowNumTh + fields.map((f, i) => `<th data-col="${esc(f)}" data-col-index="${i}" role="columnheader" aria-sort="none"><label class="csv-col-check"><input type="checkbox" data-col-select="${i}" checked></label>${esc(f)}<span class="sort-indicator" aria-hidden="true"></span></th>`).join('');
+  const ths = rowNumTh + fields.map((f, i) => `<th data-col="${escapeHtml(f)}" data-col-index="${i}" role="columnheader" aria-sort="none"><label class="csv-col-check"><input type="checkbox" data-col-select="${i}" checked></label>${escapeHtml(f)}<span class="sort-indicator" aria-hidden="true"></span></th>`).join('');
   const trs = rows.map((row, i) => {
     const tds = fields.map((f) => {
       const val = String(row[f] ?? '');
       const rendered = maskValue ? maskValue(val, f) : val;
-      return `<td title="${esc(rendered)}">${esc(rendered)}</td>`;
+      return `<td title="${escapeHtml(rendered)}">${escapeHtml(rendered)}</td>`;
     }).join('');
     return `<tr data-row-index="${i}"><td class="csv-row-num">${i + 1}</td>${tds}</tr>`;
   }).join('');
@@ -55,9 +57,6 @@ export function renderCsvTable(content: string, path: string, maskValue?: Secret
   </div>`;
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 const NUM_RE = /^[+-]?(?:\d+(?:,\d{3})*(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const DATE_RE = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}/;
@@ -222,7 +221,7 @@ export function initCsvColumnCopy(): void {
       const data = getSelectedColumnData(table);
       if (!data) return;
       const btn = target.closest('.csv-copy-cols') as HTMLButtonElement;
-      navigator.clipboard.writeText(data).then(() => {
+      writeClipboard(data).then(() => {
         const orig = btn.textContent;
         btn.textContent = 'コピーしました';
         btn.classList.add('csv-copy-cols--done');

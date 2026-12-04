@@ -8,6 +8,10 @@
  */
 import { diffLines, diffInline, buildRows, toUnifiedPatch, type DiffResult, type DiffRow, type InlineSegment } from './text-diff';
 import { isSecretSafeModeEnabled, maskSecrets } from './secret-mask';
+import { isTextPath } from './file-types';
+import { escapeHtml } from './html-escape';
+import { readPref, writePref } from './prefs';
+import { writeClipboard } from './clipboard';
 
 export type DiffSource =
   | { kind: 'file'; path: string }
@@ -45,28 +49,13 @@ interface GitLog {
 
 type Layout = 'split' | 'unified';
 
-const NON_TEXT_EXT = new Set([
-  'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico', 'avif',
-  'mp4', 'm4v', 'webm', 'ogv', 'mov',
-  'pdf', 'xls', 'xlsx', 'ppt', 'pptx', 'numbers', 'pages', 'key',
-]);
-
-const MAX_DIFF_CHARS = 4 * 1024 * 1024;
+/** Largest text (UTF-16 code units, ~4 MB of ASCII) the diff view compares. */
+export const MAX_DIFF_CHARS = 4 * 1024 * 1024;
 const MAX_RENDER_ROWS = 20000;
 const LAYOUT_KEY = 'docview.diffLayout';
 const IGNORE_WS_KEY = 'docview.diffIgnoreWhitespace';
 
-/** True when a file can be compared as text. */
-export function isDiffablePath(path: string): boolean {
-  const name = path.split('/').pop() ?? path;
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0) return true;
-  return !NON_TEXT_EXT.has(name.slice(dot + 1).toLowerCase());
-}
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 function baseName(path: string): string {
   return path.split('/').pop() ?? path;
@@ -96,16 +85,8 @@ function formatTime(ts: number | string): string {
   return sameDay ? hm : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm.slice(0, 5)}`;
 }
 
-function readPref(key: string): string | null {
-  try { return localStorage.getItem(key); } catch { return null; }
-}
-
-function writePref(key: string, value: string): void {
-  try { localStorage.setItem(key, value); } catch { /* storage unavailable */ }
-}
-
 function segmentsHtml(segs: InlineSegment[], cls: string): string {
-  return segs.map((s) => (s.changed ? `<span class="${cls}">${esc(s.text)}</span>` : esc(s.text))).join('');
+  return segs.map((s) => (s.changed ? `<span class="${cls}">${escapeHtml(s.text)}</span>` : escapeHtml(s.text))).join('');
 }
 
 export class DiffView {
@@ -321,7 +302,7 @@ export class DiffView {
           const out: string[] = [];
           const walk = (nodes: Array<{ path: string; type: string; children?: unknown[] }>) => {
             for (const n of nodes) {
-              if (n.type === 'file' && isDiffablePath(n.path)) out.push(n.path);
+              if (n.type === 'file' && isTextPath(n.path)) out.push(n.path);
               else if (n.children) walk(n.children as typeof nodes);
             }
           };
@@ -355,7 +336,7 @@ export class DiffView {
       this.result = null;
       this.statsEl.textContent = '';
       this.navLabel.textContent = '';
-      this.body.innerHTML = `<div class="diff-empty diff-error" role="alert">比較できません: ${esc(err instanceof Error ? err.message : String(err))}</div>`;
+      this.body.innerHTML = `<div class="diff-empty diff-error" role="alert">比較できません: ${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
       this.updateBaselineButton();
       return;
     }
@@ -422,12 +403,12 @@ export class DiffView {
             opts.push(this.option({ kind: 'git', path, rev: c.short }, `Git: ${c.short} ${formatTime(c.date)} ${subject}`, selected));
           }
         }
-        groups.push(`<optgroup label="${esc(path)}">${opts.join('')}</optgroup>`);
+        groups.push(`<optgroup label="${escapeHtml(path)}">${opts.join('')}</optgroup>`);
       }
       // Keep a selected source that isn't otherwise listed (e.g. an old commit beyond the log limit).
       const key = sourceKey(selected);
-      const listed = groups.some((g) => g.includes(`value="${esc(key)}"`));
-      const extra = listed ? '' : `<option value="${esc(key)}" selected>${esc(this.sourceLabel(selected))}</option>`;
+      const listed = groups.some((g) => g.includes(`value="${escapeHtml(key)}"`));
+      const extra = listed ? '' : `<option value="${escapeHtml(key)}" selected>${escapeHtml(this.sourceLabel(selected))}</option>`;
       return `${extra}${groups.join('')}<option value="__other__">別のファイルを選ぶ…</option>`;
     };
     this.oldSelect.innerHTML = build(oldSrc);
@@ -438,7 +419,7 @@ export class DiffView {
 
   private option(src: DiffSource, label: string, selected: DiffSource): string {
     const key = sourceKey(src);
-    return `<option value="${esc(key)}"${key === sourceKey(selected) ? ' selected' : ''}>${esc(label)}</option>`;
+    return `<option value="${escapeHtml(key)}"${key === sourceKey(selected) ? ' selected' : ''}>${escapeHtml(label)}</option>`;
   }
 
   private async onSelectChange(select: HTMLSelectElement): Promise<void> {
@@ -486,7 +467,7 @@ export class DiffView {
       let files: string[] = [];
       void this.getFileList().then((f) => {
         files = f;
-        list.innerHTML = f.map((p) => `<option value="${esc(p)}"></option>`).join('');
+        list.innerHTML = f.map((p) => `<option value="${escapeHtml(p)}"></option>`).join('');
       });
       const finish = (choice: DiffSource | null) => {
         picker.remove();
@@ -501,7 +482,7 @@ export class DiffView {
           error.textContent = '一覧にないファイルです';
           return;
         }
-        if (!isDiffablePath(value)) {
+        if (!isTextPath(value)) {
           error.textContent = 'テキストとして比較できない形式です';
           return;
         }
@@ -573,7 +554,7 @@ export class DiffView {
     const num = (cell: { line: number } | null, nav: string | null, side: string) => {
       if (!cell) return `<td class="diff-num diff-num--${side}"></td>`;
       if (!nav) return `<td class="diff-num diff-num--${side}">${cell.line}</td>`;
-      return `<td class="diff-num diff-num--${side}"><button type="button" class="diff-line-link" data-path="${esc(nav)}" data-line="${cell.line}" title="${esc(baseName(nav))} の ${cell.line} 行目を開く">${cell.line}</button></td>`;
+      return `<td class="diff-num diff-num--${side}"><button type="button" class="diff-line-link" data-path="${escapeHtml(nav)}" data-line="${cell.line}" title="${escapeHtml(baseName(nav))} の ${cell.line} 行目を開く">${cell.line}</button></td>`;
     };
     const parts: string[] = [];
     let lastChange = -1;
@@ -587,16 +568,16 @@ export class DiffView {
       let newHtml: string;
       let anchor = '';
       if (row.kind === 'equal') {
-        oldHtml = esc(row.old.text);
-        newHtml = esc(row.new.text);
+        oldHtml = escapeHtml(row.old.text);
+        newHtml = escapeHtml(row.new.text);
       } else {
         if (row.changeIndex !== lastChange) {
           anchor = ` data-change="${row.changeIndex}"`;
           lastChange = row.changeIndex;
         }
         const inline = row.old && row.new ? diffInline(row.old.text, row.new.text) : null;
-        oldHtml = row.old ? (inline ? segmentsHtml(inline.old, 'diff-word-del') : esc(row.old.text)) : '';
-        newHtml = row.new ? (inline ? segmentsHtml(inline.new, 'diff-word-add') : esc(row.new.text)) : '';
+        oldHtml = row.old ? (inline ? segmentsHtml(inline.old, 'diff-word-del') : escapeHtml(row.old.text)) : '';
+        newHtml = row.new ? (inline ? segmentsHtml(inline.new, 'diff-word-add') : escapeHtml(row.new.text)) : '';
       }
       if (this.layout === 'split') {
         const oldCls = row.kind === 'equal' ? '' : row.old ? ' diff-cell--del' : ' diff-cell--empty';
@@ -750,7 +731,7 @@ export class DiffView {
     const patch = this.patchText();
     if (!patch) { this.hooks.notify('差分がありません'); return; }
     try {
-      await navigator.clipboard.writeText(patch);
+      await writeClipboard(patch);
       this.hooks.notify('パッチをコピーしました');
     } catch {
       this.hooks.notify('クリップボードにコピーできませんでした');

@@ -18,14 +18,21 @@ import { ImageMetaPanel } from './image-meta-panel';
 import { HelpModal } from './help-modal';
 import { UrlBar } from './url-bar';
 import { isSecretSafeModeEnabled, maskSecretValue, maskSecrets } from './secret-mask';
-import { DiffView, isDiffablePath, type DiffSource, type Snapshot } from './diff-view';
+import { DiffView, MAX_DIFF_CHARS, type DiffSource, type Snapshot } from './diff-view';
+import { detectFileType, getExt, isTextPath, FILE_PICKER_ACCEPT, type FileType } from './file-types';
+import { parseLineSpec } from './locator';
 import { diffLines } from './text-diff';
 import { LinkReport } from './link-report';
-import DOMPurify from 'dompurify';
 import hljs from 'highlight.js';
 import './style.css';
+import { escapeHtml } from './html-escape';
+import { sanitizeSvg } from './svg-sanitize';
+import { formatBytes } from './format-bytes';
+import { readPref, writePref, removePref } from './prefs';
+import { writeClipboard } from './clipboard';
 
-const MAX_FILE_SIZE = 1024 * 1024; // 1MB
+// Text longer than this (UTF-16 code units) asks before rendering; not a limit.
+const LARGE_FILE_WARNING_CHARS = 1024 * 1024;
 const CHUNK_THRESHOLD = 5 * 1024 * 1024; // 5MB — files above this use chunked loading
 const FONT_SIZE_STORAGE_KEY = 'docview.fontSize';
 const FONT_SIZE_MIN = 50;
@@ -54,7 +61,7 @@ function isCurrentPaneLoad(pane: PaneId, seq: number, target: HTMLElement): bool
     : seq === rightLoadSeq && target === splitViewer && splitActive;
 }
 let sidebarVisible = false;
-let tocVisible = localStorage.getItem('docview.tocVisible') !== 'false';
+let tocVisible = readPref('docview.tocVisible') !== 'false';
 let wordWrap = false; // (#7)
 const scrollPositions = new Map<string, number>();
 
@@ -73,11 +80,14 @@ let currentHighlightedLine: number | null = null;
 let splitCurrentHighlightedLine: number | null = null;
 let activePane: PaneId = 'left';
 let splitFindBar: FindBar | null = null;
-let syncSplitScroll = localStorage.getItem('docview.syncSplitScroll') !== 'false';
+let syncSplitScroll = readPref('docview.syncSplitScroll') !== 'false';
 let syncingSplitScroll = false;
-let leftCompareHeader: HTMLDivElement | null = null;
-let leftComparePath: HTMLSpanElement | null = null;
-let rightComparePath: HTMLSpanElement | null = null;
+// Split view (two documents side by side) pane headers. Its CSS classes are
+// named compare-pane-* for historical reasons; it is unrelated to the image
+// compare view below and to the text diff view.
+let leftSplitHeader: HTMLDivElement | null = null;
+let leftSplitPathLabel: HTMLSpanElement | null = null;
+let rightSplitPathLabel: HTMLSpanElement | null = null;
 let btnSyncScroll: HTMLButtonElement | null = null;
 
 // --- Compare view (multi-pane image compare) state ---
@@ -110,6 +120,7 @@ const btnPrint = document.getElementById('btn-print') as HTMLButtonElement;
 const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
 const btnSlides = document.getElementById('btn-slides') as HTMLButtonElement;
 const fileInput = document.getElementById('file-input') as HTMLInputElement;
+fileInput.accept = FILE_PICKER_ACCEPT;
 const sidebar = document.getElementById('sidebar') as HTMLElement;
 const breadcrumb = document.getElementById('breadcrumb') as HTMLElement;
 const tocSidebar = document.getElementById('toc-sidebar') as HTMLElement;
@@ -155,7 +166,7 @@ function buildCompareTabPath(paths: string[]): string {
 
 function buildCompareTabTitle(paths: string[]): string {
   const names = paths.map((p) => p.split('/').pop() ?? p);
-  // "Compare: a.png, b.png" or "Compare: a.png, b.png (+2)" when more
+  // "Compare: a.png + b.png", "… + c.png", or "Compare: a.png, b.png (+2)" for 4
   if (paths.length === 2) return `Compare: ${names[0]} + ${names[1]}`;
   if (paths.length === 3) return `Compare: ${names[0]} + ${names[1]} + ${names[2]}`;
   // 4: show first two + count suffix
@@ -173,82 +184,23 @@ function handleTabSelect(path: string): void {
   void loadServerFile(path);
 }
 
-function handleTabClose(path: string): void {
-  if (!path) {
-    showWelcome();
-    return;
-  }
-  if (isCompareTabPath(path)) {
-    const paths = parseCompareTabPath(path);
-    if (paths) void renderCompare(paths, { fromTabSwitch: true });
-    return;
-  }
-  if (compareActive) closeCompareView({ skipAlbumRestore: true });
-  void loadServerFile(path);
-}
-
 const tabBar = new TabBar(
   tabBarEl,
   (path) => handleTabSelect(path),
-  (path) => handleTabClose(path),
+  (nextActivePath) => {
+    if (nextActivePath === null) showWelcome();
+    else handleTabSelect(nextActivePath);
+  },
 );
 let splitTabBar: TabBar | null = null;
 
-// --- File type detection ---
-const MARKDOWN_EXT = new Set(['.md', '.markdown', '.mdx', '.txt']);
-const MERMAID_EXT = new Set(['.mmd', '.mermaid']);
-const DATA_EXT = new Set(['.json', '.yaml', '.yml']);
-const CSV_EXT = new Set(['.csv', '.tsv']);
-const JSONL_EXT = new Set(['.jsonl', '.ndjson']);
-const CONFIG_EXT = new Set(['.toml', '.ini', '.conf', '.env', '.cfg', '.properties']);
-const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico']);
-const VIDEO_EXT = new Set(['.mp4', '.m4v', '.webm', '.ogv', '.mov']);
-const OFFICE_EXT = new Set(['.xls', '.xlsx', '.ppt', '.pptx', '.numbers', '.pages', '.key']);
-const PDF_EXT = new Set(['.pdf']);
-const LOG_EXT = new Set(['.log']);
-const CRON_EXT = new Set(['.cron', '.crontab']);
-const HTML_EXT = new Set(['.html', '.htm']);
-
-type FileType = 'markdown' | 'mermaid' | 'data' | 'csv' | 'jsonl' | 'config' | 'log' | 'cron' | 'image' | 'video' | 'office' | 'pdf' | 'html' | 'unknown';
-
-function getExt(path: string): string {
-  return '.' + (path.split('.').pop()?.toLowerCase() || '');
-}
-
-// crontab ファイルは拡張子を持たないことが多い (例: crontab, /etc/crontab, cron.d/*)
-function isCrontabFile(path: string): boolean {
-  const base = (path.split('/').pop() || '').toLowerCase();
-  if (base === 'crontab') return true;
-  if (/(^|\/)cron\.d\//.test(path)) return true;
-  return false;
-}
-
-function detectFileType(path: string): FileType {
-  const ext = getExt(path);
-  if (MARKDOWN_EXT.has(ext)) return 'markdown';
-  if (MERMAID_EXT.has(ext)) return 'mermaid';
-  if (DATA_EXT.has(ext)) return 'data';
-  if (CSV_EXT.has(ext)) return 'csv';
-  if (JSONL_EXT.has(ext)) return 'jsonl';
-  if (CONFIG_EXT.has(ext)) return 'config';
-  if (LOG_EXT.has(ext)) return 'log';
-  if (CRON_EXT.has(ext) || isCrontabFile(path)) return 'cron';
-  if (IMAGE_EXT.has(ext)) return 'image';
-  if (VIDEO_EXT.has(ext)) return 'video';
-  if (OFFICE_EXT.has(ext)) return 'office';
-  if (PDF_EXT.has(ext)) return 'pdf';
-  if (HTML_EXT.has(ext)) return 'html';
-  return 'unknown';
-}
-
 function langFromExt(path: string): string {
-  const ext = path.split('.').pop()?.toLowerCase() || '';
   const map: Record<string, string> = {
-    json: 'json', yaml: 'yaml', yml: 'yaml',
-    toml: 'toml', ini: 'ini', conf: 'ini',
-    env: 'bash', cfg: 'ini', properties: 'properties',
+    '.json': 'json', '.yaml': 'yaml', '.yml': 'yaml',
+    '.toml': 'toml', '.ini': 'ini', '.conf': 'ini',
+    '.env': 'bash', '.cfg': 'ini', '.properties': 'properties',
   };
-  return map[ext] || 'plaintext';
+  return map[getExt(path)] || 'plaintext';
 }
 
 // --- TOC ---
@@ -264,13 +216,12 @@ const helpModal = new HelpModal();
 // The first text loaded for a path in this session is kept as its baseline, so
 // edits made by another tool while the file is open can be reviewed as a diff.
 const SNAPSHOT_LIMIT = 50;
-const SNAPSHOT_MAX_CHARS = 4 * 1024 * 1024;
 const liveSnapshots = new Map<string, Snapshot>();
 const btnLiveChanges = document.getElementById('btn-live-changes') as HTMLButtonElement | null;
 const btnDiff = document.getElementById('btn-diff') as HTMLButtonElement | null;
 
 function recordSnapshot(path: string, text: string, replace = false): void {
-  if (text.length > SNAPSHOT_MAX_CHARS) return;
+  if (text.length > MAX_DIFF_CHARS) return; // could never be diffed
   if (liveSnapshots.has(path) && !replace) {
     // Refresh LRU order without replacing the baseline.
     const snap = liveSnapshots.get(path)!;
@@ -310,13 +261,13 @@ const diffView = new DiffView({
     if (path === currentFilePath) updateLiveChangeChip(path, text);
   },
   openLocation: (path, line) => openFileLocation(path, line, null, 'left'),
-  notify: (message) => showCopyToast(message),
+  notify: (message) => showToast(message),
 });
 
 /** Open the most useful diff for a file: unseen live edits first, then Git HEAD. */
 async function openDiffForFile(path: string | null): Promise<void> {
-  if (!path || !isDiffablePath(path)) {
-    showCopyToast('テキストファイルを開いているときに使えます');
+  if (!path || !isTextPath(path)) {
+    showToast('テキストファイルを開いているときに使えます');
     return;
   }
   const working: DiffSource = { kind: 'file', path };
@@ -335,8 +286,8 @@ async function openDiffForFile(path: string | null): Promise<void> {
 
 /** Compare two served files (old → new). */
 function compareFiles(oldPath: string, newPath: string): void {
-  if (!isDiffablePath(oldPath) || !isDiffablePath(newPath)) {
-    showCopyToast('テキストとして比較できない形式です');
+  if (!isTextPath(oldPath) || !isTextPath(newPath)) {
+    showToast('テキストとして比較できない形式です');
     return;
   }
   void diffView.open({ kind: 'file', path: oldPath }, { kind: 'file', path: newPath });
@@ -344,7 +295,7 @@ function compareFiles(oldPath: string, newPath: string): void {
 
 const linkReport = new LinkReport({
   openLocation: (path, line) => openFileLocation(path, line, null, 'left'),
-  notify: (message) => showCopyToast(message),
+  notify: (message) => showToast(message),
 });
 
 btnLiveChanges?.addEventListener('click', () => {
@@ -417,8 +368,8 @@ function formatPanePath(path: string | null): string {
 }
 
 function updatePaneLabels() {
-  if (leftComparePath) leftComparePath.textContent = formatPanePath(currentFilePath);
-  if (rightComparePath) rightComparePath.textContent = formatPanePath(splitFilePath);
+  if (leftSplitPathLabel) leftSplitPathLabel.textContent = formatPanePath(currentFilePath);
+  if (rightSplitPathLabel) rightSplitPathLabel.textContent = formatPanePath(splitFilePath);
 }
 
 function updateSyncScrollButton() {
@@ -439,7 +390,7 @@ function setActivePane(pane: PaneId) {
 
 function toggleSyncSplitScroll() {
   syncSplitScroll = !syncSplitScroll;
-  localStorage.setItem('docview.syncSplitScroll', String(syncSplitScroll));
+  writePref('docview.syncSplitScroll', String(syncSplitScroll));
   updateSyncScrollButton();
 }
 
@@ -488,9 +439,14 @@ function addCopyButtons(target: HTMLElement = viewer) {
     btn.addEventListener('click', () => {
       const code = block.querySelector('code');
       if (code) {
-        navigator.clipboard.writeText(code.textContent || '');
-        btn.textContent = 'Copied!';
-        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        // Report the clipboard's actual result (it rejects without permission
+        // or outside a secure context).
+        writeClipboard(code.textContent || '').then(
+          () => { btn.textContent = 'Copied!'; },
+          () => { btn.textContent = 'Copy failed'; },
+        ).finally(() => {
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        });
       }
     });
     block.style.position = 'relative';
@@ -527,9 +483,9 @@ function addHeadingCopyButtons(target: HTMLElement, path: string) {
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        navigator.clipboard.writeText(ref).then(
-          () => showCopyToast(`Copied: ${ref}`),
-          () => showCopyToast(`Reference: ${ref}`),
+        writeClipboard(ref).then(
+          () => showToast(`Copied: ${ref}`),
+          () => showToast(`Reference: ${ref}`),
         );
       });
       h.appendChild(btn);
@@ -630,7 +586,10 @@ viewer.addEventListener('scroll', () => handlePaneScroll('left'));
 
 // --- URL hash routing (#9) ---
 // Format: #file=<path>[&line=<N>[-<M>]] or #album=<path>[&recursive=0|1]
-// or #compare=<path1>&compare=<path2>[&compare=<path3>[&compare=<path4>]]
+// or #compare=<path1>&compare=<path2>[&compare=<path3>[&compare=<path4>]].
+// A single comma-separated value (#compare=<path1>,<path2>) is also accepted
+// for older links; it cannot express paths containing commas, so
+// buildCompareHash always writes the repeated form.
 interface ParsedHash {
   path: string | null;
   line: number | null;
@@ -670,23 +629,7 @@ function parseHash(hash: string = location.hash): ParsedHash {
     };
   }
   const path = params.get('file');
-  const lineStr = params.get('line');
-  let line: number | null = null;
-  let lineEnd: number | null = null;
-  if (lineStr) {
-    const m = lineStr.match(/^(\d+)(?:-(\d+))?$/);
-    if (m) {
-      line = parseInt(m[1], 10);
-      if (m[2]) {
-        lineEnd = parseInt(m[2], 10);
-        if (lineEnd < line) [line, lineEnd] = [lineEnd, line];
-      }
-    }
-  }
-  if (line !== null && (!Number.isSafeInteger(line) || line < 1 || (lineEnd !== null && (!Number.isSafeInteger(lineEnd) || lineEnd < 1)))) {
-    line = null;
-    lineEnd = null;
-  }
+  const { line, lineEnd } = parseLineSpec(params.get('line'));
   return { path, line, lineEnd, albumPath: null, albumRecursive: false, comparePaths: null };
 }
 
@@ -788,7 +731,7 @@ function scrollToLine(line: number, lineEnd: number | null, target: HTMLElement 
   return true;
 }
 
-function showCopyToast(message: string) {
+function showToast(message: string) {
   const existing = document.getElementById('copy-toast');
   if (existing) existing.remove();
   const toast = document.createElement('div');
@@ -818,7 +761,7 @@ function jumpToTableRow(input: HTMLInputElement) {
     pane = 'right';
   }
   if (!scrollToLine(clamped, null, target, pane)) {
-    showCopyToast(`行 ${clamped} が見つかりません`);
+    showToast(`行 ${clamped} が見つかりません`);
   }
 }
 
@@ -845,13 +788,13 @@ async function copyLinkToLine(pane: PaneId, line: number, lineEnd: number | null
   if (pane === 'left') updateHash(path, line, lineEnd);
   const url = `${location.origin}${location.pathname}${buildHash(path, line, lineEnd)}`;
   try {
-    await navigator.clipboard.writeText(url);
+    await writeClipboard(url);
     const label = lineEnd != null && lineEnd !== line
       ? `Copied link to lines ${line}–${lineEnd}`
       : `Copied link to line ${line}`;
-    showCopyToast(label);
+    showToast(label);
   } catch {
-    showCopyToast(`Link: ${url}`);
+    showToast(`Link: ${url}`);
   }
 }
 
@@ -1218,13 +1161,6 @@ function renderHighlighted(content: string, path: string, target: HTMLElement = 
   target.innerHTML = `<div class="data-view"><span class="data-lang">${ext}</span><pre class="hljs has-line-nums"><code>${numbered}</code></pre></div>`;
 }
 
-function formatFileSize(size: number | null | undefined): string {
-  if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) return '';
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`;
-  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(size < 10 * 1024 * 1024 ? 1 : 0)} MB`;
-  return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
 
 function officeKind(path: string): 'Excel' | 'PowerPoint' | 'Numbers' | 'Pages' | 'Keynote' | 'Office' {
   const ext = getExt(path);
@@ -1246,13 +1182,13 @@ async function renderOfficeUnsupported(path: string, target: HTMLElement = viewe
   let isDirectory = false;
 
   if (options.localFile) {
-    sizeText = formatFileSize(options.localFile.size);
+    sizeText = formatBytes(options.localFile.size);
   } else if (!options.remote) {
     try {
       const metaRes = await fetch(`/api/file/meta?path=${encodeURIComponent(path)}`);
       if (metaRes.ok) {
         const meta = await metaRes.json();
-        sizeText = formatFileSize(meta.size);
+        sizeText = formatBytes(meta.size);
         mtime = meta.mtime ?? null;
         isDirectory = Boolean(meta.isDirectory);
       }
@@ -1356,7 +1292,7 @@ async function renderVideo(path: string, target: HTMLElement = viewer, src?: str
     if (!v.parentElement) return;
     v.parentElement.insertAdjacentHTML(
       'beforeend',
-      `<div class="video-view__error">この動画はこのブラウザで再生できないコーデックの可能性があります。${escapeHtml(path).endsWith('.mov') ? ' (.mov は QuickTime コンテナ依存)' : ''}</div>`,
+      `<div class="video-view__error">この動画はこのブラウザで再生できないコーデックの可能性があります。${getExt(path) === '.mov' ? ' (.mov は QuickTime コンテナ依存)' : ''}</div>`,
     );
   });
 }
@@ -1374,7 +1310,7 @@ async function renderImage(path: string) {
       }
       const svgText = await res.text();
       if (seq !== leftLoadSeq) return;
-      const cleanSvg = DOMPurify.sanitize(svgText, { USE_PROFILES: { html: true, svg: true, svgFilters: true }, ADD_TAGS: ['use', 'foreignObject'] });
+      const cleanSvg = sanitizeSvg(svgText);
       viewer.innerHTML = `<div class="image-view"><div class="svg-container">${cleanSvg}</div><p class="image-caption">${escapeHtml(path)}</p></div>`;
       const svgEl = viewer.querySelector('.svg-container svg') as SVGElement | null;
       if (svgEl) {
@@ -1423,7 +1359,7 @@ function parseStoredFontSize(raw: string | null): number | null {
 
 function removeStoredFontSize(): void {
   try {
-    window.localStorage.removeItem(FONT_SIZE_STORAGE_KEY);
+    removePref(FONT_SIZE_STORAGE_KEY);
   } catch {
     // Storage is optional; keep the in-memory preference when access is unavailable.
   }
@@ -1431,7 +1367,7 @@ function removeStoredFontSize(): void {
 
 function loadFontSize(): number {
   try {
-    const raw = window.localStorage.getItem(FONT_SIZE_STORAGE_KEY);
+    const raw = readPref(FONT_SIZE_STORAGE_KEY);
     const parsed = parseStoredFontSize(raw);
     if (parsed !== null) return parsed;
     if (raw !== null) removeStoredFontSize();
@@ -1443,7 +1379,7 @@ function loadFontSize(): number {
 
 function persistFontSize(value: number): void {
   try {
-    window.localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(value));
+    writePref(FONT_SIZE_STORAGE_KEY, String(value));
   } catch {
     // Storage is optional; the current page still keeps the selected value.
   }
@@ -1577,7 +1513,7 @@ async function enterMarpSlideMode(source: string) {
   try {
     deck = await renderMarpDeck(source);
   } catch {
-    showCopyToast('Marp スライドの生成に失敗しました');
+    showToast('Marp スライドの生成に失敗しました');
     return;
   }
   if (deck.slideCount === 0 || seq !== leftLoadSeq || document.querySelector('.marp-slide-overlay')) return;
@@ -1649,9 +1585,6 @@ async function enterMarpSlideMode(source: string) {
   show(0);
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
 
 function leaveCompareViewForNavigation(): void {
   if (compareActive) closeCompareView({ skipAlbumRestore: true });
@@ -1697,10 +1630,6 @@ async function loadAlbumView(albumPath: string, recursive = false): Promise<void
   await renderAlbum(
     albumPath,
     viewer,
-    (imagePath: string) => {
-      _currentAlbumPath = null;
-      void loadServerFile(imagePath);
-    },
     recursive,
     (paths: string[]) => {
       void renderCompare(paths);
@@ -1718,10 +1647,6 @@ async function reloadCurrentAlbum(): Promise<void> {
   await refreshAlbum(
     albumPath,
     viewer,
-    (imagePath: string) => {
-      _currentAlbumPath = null;
-      void loadServerFile(imagePath);
-    },
     _currentAlbumRecursive,
     (paths: string[]) => {
       void renderCompare(paths);
@@ -1753,8 +1678,8 @@ function closeCompareView(opts: CloseCompareOptions = {}): void {
   // Remove the compare tab entry
   if (!opts.skipTabRemoval && closedPaths.length >= 2) {
     const tabPath = buildCompareTabPath(closedPaths);
-    // Directly splice the tab list without re-triggering onClose navigation
-    removeTabSilent(tabBar, tabPath);
+    // Directly splice the tab list without re-triggering onActiveTabClosed navigation
+    tabBar.removeTabSilently(tabPath);
   }
 
   if (opts.skipAlbumRestore) return;
@@ -1769,40 +1694,6 @@ function closeCompareView(opts: CloseCompareOptions = {}): void {
     history.replaceState(null, '', location.pathname + location.search);
     showWelcome();
   }
-}
-
-// TabBar internal shape reused for silent tab manipulation (compare view needs
-// to add/remove tabs without recursive onClose/onSelect firing).
-interface TabBarInternals {
-  tabs: Array<{ path: string; name: string; kind?: 'file' | 'compare' }>;
-  activePath: string | null;
-  render: () => void;
-}
-
-// Open or re-activate a compare tab with a custom display title.
-function openCompareTab(bar: TabBar, tabPath: string, title: string): void {
-  const anyBar = bar as unknown as TabBarInternals;
-  const existing = anyBar.tabs.find((t) => t.path === tabPath);
-  if (existing) {
-    existing.name = title;
-    existing.kind = 'compare';
-  } else {
-    anyBar.tabs.push({ path: tabPath, name: title, kind: 'compare' });
-  }
-  anyBar.activePath = tabPath;
-  anyBar.render();
-}
-
-// Remove a tab entry without triggering onSelect/onClose callbacks.
-function removeTabSilent(bar: TabBar, tabPath: string): void {
-  const anyBar = bar as unknown as TabBarInternals;
-  const idx = anyBar.tabs.findIndex((t) => t.path === tabPath);
-  if (idx < 0) return;
-  anyBar.tabs.splice(idx, 1);
-  if (anyBar.activePath === tabPath) {
-    anyBar.activePath = null;
-  }
-  anyBar.render();
 }
 
 interface RenderCompareOptions {
@@ -1827,7 +1718,7 @@ async function renderCompare(paths: string[], opts: RenderCompareOptions = {}): 
   // Register a compare tab entry so users can switch back via tabs
   if (!opts.fromTabSwitch) {
     const tabPath = buildCompareTabPath(paths);
-    openCompareTab(tabBar, tabPath, buildCompareTabTitle(paths));
+    tabBar.openCompareTab(tabPath, buildCompareTabTitle(paths));
   } else {
     tabBar.setActive(buildCompareTabPath(paths));
   }
@@ -1903,10 +1794,7 @@ async function loadImageIntoComparePane(path: string, paneIndex: number, wrap: H
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const svgText = await res.text();
-      const cleanSvg = DOMPurify.sanitize(svgText, {
-        USE_PROFILES: { html: true, svg: true, svgFilters: true },
-        ADD_TAGS: ['use', 'foreignObject'],
-      });
+      const cleanSvg = sanitizeSvg(svgText);
       wrap.innerHTML = `<div class="image-view compare-image-view"><div class="svg-container">${cleanSvg}</div></div>`;
     } catch {
       wrap.innerHTML = '<div class="compare-load-error">画像を読み込めませんでした</div>';
@@ -2203,8 +2091,8 @@ async function loadServerFile(path: string) {
           await chunked.init();
           if (seq !== leftLoadSeq) return;
 
-          // If log format is unknown, fall back to plain chunked text
-          if (chunked.isLogUnknown()) {
+          // Logs ChunkedTable cannot page (unknown format, Laravel) load whole.
+          if (chunked.needsFullFileFallback()) {
             await loadFullFile(path, seq);
           } else {
             // ChunkedTable consumed the line target (page navigation). Clear
@@ -2325,7 +2213,7 @@ async function loadFullFile(path: string, seq: number) {
   updateLiveChangeChip(path, content);
 
   // Large file warning
-  if (content.length > MAX_FILE_SIZE) {
+  if (content.length > LARGE_FILE_WARNING_CHARS) {
     viewer.innerHTML = `<div class="error-banner">
       <p><strong>Large file</strong> (${(content.length / 1024).toFixed(0)} KB)</p>
       <p>This file may be slow to render.</p>
@@ -2418,7 +2306,7 @@ function applyTocVisibility(visible: boolean, focusBtn?: boolean) {
   tocSidebar.setAttribute('aria-hidden', String(!tocVisible));
   btnToc.classList.toggle('toolbar-btn-active', tocVisible);
   btnToc.setAttribute('aria-pressed', String(tocVisible));
-  localStorage.setItem('docview.tocVisible', String(tocVisible));
+  writePref('docview.tocVisible', String(tocVisible));
   if (!visible && focusBtn) btnToc.focus();
 }
 
@@ -2513,9 +2401,6 @@ function handleKeyboard(e: KeyboardEvent) {
     e.preventDefault();
     getFindBarForPane(getNavigationPane())?.open();
     return;
-  }
-  if (e.key === 'n' && !e.metaKey && !e.ctrlKey) {
-    // n/N for next/prev match when find was used
   }
 
   // Diff for the current file (live edits since opened, else Git HEAD)
@@ -2725,12 +2610,12 @@ async function openInApp(path: string) {
     });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      showCopyToast(`アプリで開けません: ${detail.error ?? res.status}`);
+      showToast(`アプリで開けません: ${detail.error ?? res.status}`);
       return;
     }
-    showCopyToast('アプリで開きました');
+    showToast('アプリで開きました');
   } catch {
-    showCopyToast('アプリで開けません');
+    showToast('アプリで開けません');
   }
 }
 
@@ -2744,12 +2629,12 @@ async function revealInOS(folderPath: string) {
     });
     if (!res.ok) {
       const detail = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      showCopyToast(`フォルダを開けません: ${detail.error ?? res.status}`);
+      showToast(`フォルダを開けません: ${detail.error ?? res.status}`);
       return;
     }
-    showCopyToast('フォルダを開きました');
+    showToast('フォルダを開きました');
   } catch {
-    showCopyToast('フォルダを開けません');
+    showToast('フォルダを開けません');
   }
 }
 
@@ -2830,17 +2715,17 @@ function initImageZoom(target: HTMLElement = viewer) {
 
 // --- Split view ---
 function ensureLeftCompareHeader() {
-  if (leftCompareHeader) return;
-  leftCompareHeader = document.createElement('div');
-  leftCompareHeader.className = 'pane-header compare-pane-header';
-  leftCompareHeader.innerHTML = `
+  if (leftSplitHeader) return;
+  leftSplitHeader = document.createElement('div');
+  leftSplitHeader.className = 'pane-header compare-pane-header';
+  leftSplitHeader.innerHTML = `
     <div class="compare-pane-info">
       <span class="pane-title">Left</span>
       <span class="compare-pane-path"></span>
     </div>`;
-  leftComparePath = leftCompareHeader.querySelector('.compare-pane-path') as HTMLSpanElement;
-  leftCompareHeader.addEventListener('click', () => setActivePane('left'));
-  viewerPane.insertBefore(leftCompareHeader, tabBarEl);
+  leftSplitPathLabel = leftSplitHeader.querySelector('.compare-pane-path') as HTMLSpanElement;
+  leftSplitHeader.addEventListener('click', () => setActivePane('left'));
+  viewerPane.insertBefore(leftSplitHeader, tabBarEl);
 }
 
 function renderSplitEmptyState() {
@@ -2891,7 +2776,7 @@ function toggleSplitView() {
     splitViewer = pane.querySelector('#viewer-right')!;
     splitTabBarEl = pane.querySelector('#tab-bar-right') as HTMLElement;
     splitProgressBar = pane.querySelector('#progress-bar-right') as HTMLElement;
-    rightComparePath = pane.querySelector('.compare-pane-path') as HTMLSpanElement;
+    rightSplitPathLabel = pane.querySelector('.compare-pane-path') as HTMLSpanElement;
     btnSyncScroll = pane.querySelector('.compare-sync-btn') as HTMLButtonElement;
     splitTabBar = new TabBar(
       splitTabBarEl,
@@ -2899,12 +2784,12 @@ function toggleSplitView() {
         setActivePane('right');
         void loadIntoSplit(path);
       },
-      (path) => {
+      (nextActivePath) => {
         setActivePane('right');
-        if (path) {
-          void loadIntoSplit(path);
-        } else {
+        if (nextActivePath === null) {
           resetSplitPane();
+        } else {
+          void loadIntoSplit(nextActivePath);
         }
       }
     );
@@ -2937,7 +2822,7 @@ function toggleSplitView() {
     splitPendingLineJump = null;
     splitCurrentHighlightedLine = null;
     splitFindBar = null;
-    rightComparePath = null;
+    rightSplitPathLabel = null;
     btnSyncScroll = null;
     setActivePane('left');
     updatePaneLabels();
@@ -2972,7 +2857,7 @@ async function loadIntoSplit(path: string) {
         }
         const svgText = await res.text();
         if (!isCurrent()) return;
-        const cleanSvg = DOMPurify.sanitize(svgText, { USE_PROFILES: { html: true, svg: true, svgFilters: true }, ADD_TAGS: ['use', 'foreignObject'] });
+        const cleanSvg = sanitizeSvg(svgText);
         target.innerHTML = `<div class="image-view"><div class="svg-container">${cleanSvg}</div></div>`;
       } catch {
         if (isCurrent()) showError(`Connection error loading: ${path}`, target);
@@ -3046,12 +2931,12 @@ async function init() {
         collapseSidebarOnMobile();
       },
       {
-        notify: (msg) => showCopyToast(msg),
+        notify: (msg) => showToast(msg),
         openInSplit,
         openInApp,
         revealInOS,
         absPath: (rel) => (serverRootPath ? `${serverRootPath.replace(/\/$/, '')}/${rel}` : null),
-        canDiff: isDiffablePath,
+        canDiff: isTextPath,
         currentPath: () => currentFilePath,
         compareFiles,
         showHistory: (path) => void openDiffForFile(path),

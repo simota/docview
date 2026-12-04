@@ -1,6 +1,7 @@
 import cronstrue from 'cronstrue/i18n.js';
 import { CronExpressionParser } from 'cron-parser';
 import type { SecretMasker } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 // 各ジョブで先読みする次回実行回数
 const NEXT_RUN_COUNT = 3;
@@ -158,9 +159,6 @@ function fmtInZone(d: Date, tz: string): string {
     .replace(',', '');
 }
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 // 稼働時間帯を "9–17時, 21時" のような範囲ラベルに整形する(ツールチップ用)。
 function hourRangesLabel(hours: boolean[]): string {
@@ -198,8 +196,8 @@ function renderTimeline(tl: Timeline | null): string {
     )
     .join('');
   const label = `実行: ${hourRangesLabel(tl.hours)}（各時 ${tl.perHour} 回）`;
-  return `<div class="cron-tl" title="${esc(label)}">
-    <div class="cron-tl-bar" role="img" aria-label="${esc(label)}">${segs}</div>
+  return `<div class="cron-tl" title="${escapeHtml(label)}">
+    <div class="cron-tl-bar" role="img" aria-label="${escapeHtml(label)}">${segs}</div>
     <div class="cron-tl-ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
   </div>`;
 }
@@ -248,7 +246,7 @@ function renderHeatmap(jobs: CronJob[]): string {
           // ジョブ数を max 基準で 5 段階に正規化(少ない差も濃淡で区別できるよう細分化)
           const level = Math.min(5, Math.ceil((count / max) * 5));
           const label = `${DOW_LABELS[d]}曜 ${h}時: ${count} ジョブ`;
-          return `<span class="cron-hm-cell active cron-hm-l${level}" data-d="${d}" data-h="${h}" data-level="${level}" title="${esc(label)}"></span>`;
+          return `<span class="cron-hm-cell active cron-hm-l${level}" data-d="${d}" data-h="${h}" data-level="${level}" title="${escapeHtml(label)}"></span>`;
         })
         .join('');
       return `<div class="cron-hm-row"><span class="cron-hm-day">${DOW_LABELS[d]}</span><div class="cron-hm-cells">${cells}</div></div>`;
@@ -364,9 +362,9 @@ function renderFrequency(jr: JobRuns[]): string {
     .map((r) => {
       const w = Math.max(2, (r.perDay / maxPerDay) * 100);
       return `<div class="cron-freq-row">
-        <code class="cron-freq-sched">${esc(r.job.schedule)}</code>
+        <code class="cron-freq-sched">${escapeHtml(r.job.schedule)}</code>
         <div class="cron-freq-bar-wrap"><div class="cron-freq-bar" style="width:${w.toFixed(1)}%"></div></div>
-        <span class="cron-freq-val">${esc(freqLabel(r.perDay))}</span>
+        <span class="cron-freq-val">${escapeHtml(freqLabel(r.perDay))}</span>
       </div>`;
     })
     .join('');
@@ -384,7 +382,7 @@ function renderCollisions(cols: Collision[], jr: JobRuns[], maskValue?: SecretMa
   const items = cols
     .slice(0, MAX)
     .map((c) => {
-      const jobs = c.idxs.map((i) => esc(jobLabel(jr[i].job, maskValue))).join(' / ');
+      const jobs = c.idxs.map((i) => escapeHtml(jobLabel(jr[i].job, maskValue))).join(' / ');
       return `<li><span class="cron-col-time">${fmtInZone(c.time, 'Asia/Tokyo')}</span><span class="cron-col-count">${c.idxs.length}ジョブ</span><span class="cron-col-jobs">${jobs}</span></li>`;
     })
     .join('');
@@ -399,7 +397,7 @@ export function renderCronTable(content: string, path: string, maskValue?: Secre
   const { jobs, envs } = parseCrontab(content);
 
   if (!jobs.length && !envs.length) {
-    return `<p class="error-banner">No cron entries found in ${esc(path)}</p>`;
+    return `<p class="error-banner">No cron entries found in ${escapeHtml(path)}</p>`;
   }
 
   const now = new Date();
@@ -412,7 +410,7 @@ export function renderCronTable(content: string, path: string, maskValue?: Secre
           ${envs
             .map((e) => {
               const v = maskValue ? maskValue(e.value, e.name) : e.value;
-              return `<li data-line="${e.line}"><span class="cron-env-name">${esc(e.name)}</span><span class="cron-env-eq">=</span><span class="cron-env-val">${esc(v)}</span></li>`;
+              return `<li data-line="${e.line}"><span class="cron-env-name">${escapeHtml(e.name)}</span><span class="cron-env-eq">=</span><span class="cron-env-val">${escapeHtml(v)}</span></li>`;
             })
             .join('')}
         </ul>
@@ -430,14 +428,14 @@ export function renderCronTable(content: string, path: string, maskValue?: Secre
         ? '<span class="cron-next-na">—</span>'
         : `<span class="cron-next-jst">${renderRuns(a.runsJst)}</span><span class="cron-next-utc">${renderRuns(a.runsUtc)}</span>`;
       const cmd = job.command ? (maskValue ? maskValue(job.command, '') : job.command) : '';
-      const cmdHtml = cmd ? `<code>${esc(cmd)}</code>` : '<span class="cron-empty">—</span>';
+      const cmdHtml = cmd ? `<code>${escapeHtml(cmd)}</code>` : '<span class="cron-empty">—</span>';
       const rowClass = a.valid ? '' : ' class="cron-invalid"';
       const timelineHtml = job.isReboot ? '<span class="cron-tl-na">—</span>' : renderTimeline(a.timeline);
       return `<tr data-line="${job.line}"${rowClass}>
         <td class="cron-line-num">${job.line}</td>
-        <td class="cron-sched"><code>${esc(job.schedule)}</code></td>
+        <td class="cron-sched"><code>${escapeHtml(job.schedule)}</code></td>
         <td class="cron-tl-cell">${timelineHtml}</td>
-        <td class="cron-desc"><span class="cron-desc-ja">${esc(a.descJa)}</span><span class="cron-desc-en">${esc(a.descEn)}</span></td>
+        <td class="cron-desc"><span class="cron-desc-ja">${escapeHtml(a.descJa)}</span><span class="cron-desc-en">${escapeHtml(a.descEn)}</span></td>
         <td class="cron-next">${runsHtml}</td>
         <td class="cron-cmd">${cmdHtml}</td>
       </tr>`;

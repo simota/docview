@@ -1,4 +1,5 @@
 import { isSecretSafeModeEnabled, maskSecrets, withSecretSafeParam } from './secret-mask';
+import { escapeHtml } from './html-escape';
 
 interface SearchSelection {
   path: string;
@@ -237,7 +238,7 @@ export class SearchModal {
       .slice(0, 20);
 
     this.results.innerHTML = matches
-      .map((p, i) => `<div class="search-item ${i === 0 ? 'active' : ''}" data-path="${this.escapeAttr(p)}"><span class="search-icon">📄</span><span class="search-path">${this.highlight(p, query)}</span></div>`)
+      .map((p, i) => `<div class="search-item ${i === 0 ? 'active' : ''}" data-path="${escapeHtml(p)}"><span class="search-icon">📄</span><span class="search-path">${this.highlight(p, query)}</span></div>`)
       .join('') || '<div class="search-empty">No files found</div>';
 
     this.bindClicks();
@@ -281,11 +282,11 @@ export class SearchModal {
       })
       .join('');
 
-    return `<div class="search-item search-item-fulltext ${index === 0 ? 'active' : ''}" data-path="${this.escapeAttr(result.path)}" data-line="${result.line}">
+    return `<div class="search-item search-item-fulltext ${index === 0 ? 'active' : ''}" data-path="${escapeHtml(result.path)}" data-line="${result.line}">
       <span class="search-icon">📄</span>
       <div class="search-detail">
         <div class="search-hit-header">
-          <span class="search-path">${this.escapeHtml(result.path)}</span>
+          <span class="search-path">${escapeHtml(result.path)}</span>
           <span class="search-line">Line ${result.line}</span>
         </div>
         <div class="search-context" aria-label="Match context">
@@ -297,16 +298,16 @@ export class SearchModal {
 
   private highlight(text: string, query: string): string {
     const idx = text.toLowerCase().indexOf(query.toLowerCase());
-    if (idx === -1) return this.escapeHtml(text);
+    if (idx === -1) return escapeHtml(text);
     const before = text.slice(0, idx);
     const match = text.slice(idx, idx + query.length);
     const after = text.slice(idx + query.length);
-    return `${this.escapeHtml(before)}<mark>${this.escapeHtml(match)}</mark>${this.escapeHtml(after)}`;
+    return `${escapeHtml(before)}<mark>${escapeHtml(match)}</mark>${escapeHtml(after)}`;
   }
 
   private highlightSearchText(text: string, query: string): string {
     const regex = this.buildHighlightRegex(query);
-    if (!regex) return this.escapeHtml(text);
+    if (!regex) return escapeHtml(text);
 
     let highlighted = '';
     let lastIndex = 0;
@@ -318,13 +319,13 @@ export class SearchModal {
       // terminator — matchAll already advances past them, and breaking here
       // would drop every real match that follows.
       if (!matchedText) continue;
-      highlighted += this.escapeHtml(text.slice(lastIndex, start));
-      highlighted += `<mark>${this.escapeHtml(matchedText)}</mark>`;
+      highlighted += escapeHtml(text.slice(lastIndex, start));
+      highlighted += `<mark>${escapeHtml(matchedText)}</mark>`;
       lastIndex = start + matchedText.length;
     }
 
-    if (lastIndex === 0) return this.escapeHtml(text);
-    highlighted += this.escapeHtml(text.slice(lastIndex));
+    if (lastIndex === 0) return escapeHtml(text);
+    highlighted += escapeHtml(text.slice(lastIndex));
     return highlighted;
   }
 
@@ -337,14 +338,6 @@ export class SearchModal {
     } catch {
       return null;
     }
-  }
-
-  private escapeHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  private escapeAttr(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   private bindClicks() {

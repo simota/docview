@@ -1,3 +1,6 @@
+import { escapeHtml } from './html-escape';
+import { writeClipboard } from './clipboard';
+
 /**
  * Link check report — lists relative links in Markdown documents whose
  * target does not exist (inline links, images, reference definitions and wiki
@@ -35,9 +38,6 @@ const KIND_LABEL: Record<BrokenLink['kind'], string> = {
   wiki: 'Wiki',
 };
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 export async function fetchLinkCheck(scope: string): Promise<LinkCheckResult> {
   const res = await fetch(`/api/links/check?path=${encodeURIComponent(scope)}`, { cache: 'no-store' });
@@ -55,7 +55,7 @@ function reasonText(item: BrokenLink): string {
 }
 
 /** Markdown checklist of broken links, suitable for an issue or PR comment. */
-export function linkReportMarkdown(result: LinkCheckResult): string {
+function linkReportMarkdown(result: LinkCheckResult): string {
   const lines = [`## リンク切れ: ${result.broken.length} 件 (${result.scope || 'ルート'} / ${result.scannedFiles} ファイル)`, ''];
   for (const item of result.broken) {
     const hint = item.suggestions.length > 0 ? ` — 候補: ${item.suggestions.map((s) => `\`${s}\``).join(', ')}` : '';
@@ -166,7 +166,7 @@ export class LinkReport {
       if (seq !== this.seq) return;
       this.result = null;
       this.summary.textContent = '';
-      this.body.innerHTML = `<div class="diff-empty diff-error" role="alert">チェックに失敗しました: ${esc(err instanceof Error ? err.message : String(err))}</div>`;
+      this.body.innerHTML = `<div class="diff-empty diff-error" role="alert">チェックに失敗しました: ${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
       return;
     }
     if (seq !== this.seq) return;
@@ -193,15 +193,15 @@ export class LinkReport {
     const parts: string[] = [];
     if (result.truncated) parts.push('<div class="diff-notice">件数またはファイル数が上限に達したため、一部のみ表示しています。フォルダを絞ってチェックしてください。</div>');
     for (const [source, items] of groups) {
-      parts.push(`<section class="linkcheck-group"><h3 class="linkcheck-source"><button type="button" class="linkcheck-open" data-open="${esc(source)}">${esc(source)}</button> <span class="linkcheck-count">${items.length}</span></h3><ul class="linkcheck-list">`);
+      parts.push(`<section class="linkcheck-group"><h3 class="linkcheck-source"><button type="button" class="linkcheck-open" data-open="${escapeHtml(source)}">${escapeHtml(source)}</button> <span class="linkcheck-count">${items.length}</span></h3><ul class="linkcheck-list">`);
       for (const item of items) {
         const suggestions = item.suggestions.map((s) =>
-          `<button type="button" class="linkcheck-suggestion" data-open="${esc(s)}" title="候補を開く">${esc(s)}</button>`).join(' ');
+          `<button type="button" class="linkcheck-suggestion" data-open="${escapeHtml(s)}" title="候補を開く">${escapeHtml(s)}</button>`).join(' ');
         parts.push(`<li class="linkcheck-item">
-          <button type="button" class="linkcheck-line" data-open="${esc(item.source)}" data-line="${item.line}" title="${esc(item.source)} の ${item.line} 行目を開く">L${item.line}</button>
+          <button type="button" class="linkcheck-line" data-open="${escapeHtml(item.source)}" data-line="${item.line}" title="${escapeHtml(item.source)} の ${item.line} 行目を開く">L${item.line}</button>
           <span class="linkcheck-kind linkcheck-kind--${item.kind}">${KIND_LABEL[item.kind]}</span>
-          <code class="linkcheck-link">${esc(item.link)}</code>
-          <span class="linkcheck-reason">${esc(reasonText(item))}</span>
+          <code class="linkcheck-link">${escapeHtml(item.link)}</code>
+          <span class="linkcheck-reason">${escapeHtml(reasonText(item))}</span>
           ${suggestions ? `<span class="linkcheck-hint">候補: ${suggestions}</span>` : ''}
         </li>`);
       }
@@ -213,7 +213,7 @@ export class LinkReport {
   private async copy(): Promise<void> {
     if (!this.result) return;
     try {
-      await navigator.clipboard.writeText(linkReportMarkdown(this.result));
+      await writeClipboard(linkReportMarkdown(this.result));
       this.hooks.notify('リンクチェック結果をコピーしました');
     } catch {
       this.hooks.notify('クリップボードにコピーできませんでした');
