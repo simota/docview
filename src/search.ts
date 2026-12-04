@@ -28,6 +28,8 @@ export class SearchModal {
   private fileList: string[] = [];
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private searchSeq = 0;
+  /** In-flight full-text request; aborted when superseded so the server stops scanning. */
+  private searchAbort: AbortController | null = null;
 
   constructor(onSelect: FileSelectCallback) {
     this.onSelect = onSelect;
@@ -184,6 +186,8 @@ export class SearchModal {
 
   private invalidateSearch() {
     ++this.searchSeq;
+    this.searchAbort?.abort();
+    this.searchAbort = null;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
   }
@@ -241,9 +245,12 @@ export class SearchModal {
 
   private async searchFullText(query: string) {
     const seq = ++this.searchSeq;
+    this.searchAbort?.abort();
+    const abort = new AbortController();
+    this.searchAbort = abort;
     try {
       const regexParam = this.useRegex ? '&regex=1' : '';
-      const res = await fetch(withSecretSafeParam(`/api/search?q=${encodeURIComponent(query)}${regexParam}`));
+      const res = await fetch(withSecretSafeParam(`/api/search?q=${encodeURIComponent(query)}${regexParam}`), { signal: abort.signal });
       // A newer query started while this was in flight — drop the stale result
       // so a slow early response can't overwrite fresher output.
       if (seq !== this.searchSeq) return;

@@ -3058,7 +3058,10 @@ async function init() {
         checkLinks: (path) => void linkReport.open(path),
       },
     );
-    await fileTree.load();
+    // The document does not depend on the tree: start both requests now so
+    // a large tree (one /api/tree walk) no longer delays the first render.
+    // FileTree remembers setActive() and applies it when the tree renders.
+    const treeLoaded = fileTree.load();
 
     // Wire up TOC backlinks to navigate files
     toc.setFileSelectCallback((path) => { void loadServerFile(path); collapseSidebarOnMobile(); });
@@ -3106,6 +3109,7 @@ async function init() {
         }
         void loadServerFile(startFile);
       } else {
+        await treeLoaded;
         const firstFile = sidebar.querySelector('.filetree-item[data-type="file"]') as HTMLElement;
         if (firstFile?.dataset.path) {
           void loadServerFile(firstFile.dataset.path);
